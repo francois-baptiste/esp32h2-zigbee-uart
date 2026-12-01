@@ -1,0 +1,55 @@
+menu "H2 Zigbee -> UART bridge"
+
+    menu "UART link (Heltec / OpenFrisquetVisio)"
+        config APP_UART_PORT
+            int "UART port number"
+            range 0 1
+            default 1
+
+        config APP_UART_TX_GPIO
+            int "TX GPIO (H2 -> Heltec RX)"
+            range 0 27
+            default 24
+
+        config APP_UART_RX_GPIO
+            int "RX GPIO (Heltec TX -> H2)"
+            range 0 27
+            default 23
+
+        config APP_UART_BAUDRATE
+            int "Baud rate"
+            default 115200
+
+        config APP_JSON_INCLUDE_SOURCE
+            bool "Add source address/endpoint to each JSON line"
+            default n
+            help
+                When enabled, lines become
+                {"temp":20.5,"unit":"C","src":"0x1A2B","ep":1}
+                instead of {"temp":20.5,"unit":"C"}.
+    endmenu
+
+    menu "Zigbee temperature binding"
+        config APP_AUTO_BIND
+            bool "Auto-discover 0x0402 sensors and bind them to this device"
+            default y
+            help
+                On join/reboot (broadcast) and on every device announce,
+                send a Match_Desc for the Temperature Measurement server
+                cluster, then bind matching sensors to our endpoint and
+                configure attribute reporting.
+
+        config APP_REPORT_MIN_INTERVAL
+            int "Reporting min interval (s)"
+            default 10
+
+        config APP_REPORT_MAX_INTERVAL
+            int "Reporting max interval (s)"
+            default 300
+
+        config APP_REPORT_CHANGE
+            int "Reportable change (0.01 degC units)"
+            default 10
+    endmenu
+
+endmenu

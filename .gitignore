@@ -1,0 +1,36 @@
+# --- ESP-IDF build outputs ---------------------------------------------------
+build/
+build-*/
+*.bin
+*.elf
+*.map
+
+# --- Generated configuration (regenerated from sdkconfig.defaults*) ---------
+sdkconfig
+sdkconfig.old
+sdkconfig.*
+!sdkconfig.defaults
+!sdkconfig.defaults.*
+
+# --- IDF Component Manager (dependencies.lock IS committed) ----------------
+managed_components/
+
+# --- Editors / OS / tooling ---------------------------------------------------
+.vscode/
+.idea/
+.cache/
+.clangd
+compile_commands.json
+*.swp
+*~
+.DS_Store
+
+# --- Python -----------------------------------------------------------------
+__pycache__/
+*.pyc
+.venv/
+
+# --- Secrets (never commit) -------------------------------------------------
+.env
+*.pem
+*.key

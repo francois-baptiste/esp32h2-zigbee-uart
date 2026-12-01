@@ -1,0 +1,23 @@
+# --- Cible -----------------------------------------------------------------
+CONFIG_IDF_TARGET="esp32h2"
+CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y
+
+# --- Partitions (zb_storage / zb_fct requises par la pile ZBOSS) -----------
+CONFIG_PARTITION_TABLE_CUSTOM=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
+CONFIG_PARTITION_TABLE_FILENAME="partitions.csv"
+
+# --- Console sur l'USB-C (USB-Serial-JTAG) ---------------------------------
+# GPIO23/24 sont les broches UART0 par défaut : on libère UART0 pour que
+# UART1 (vers le Heltec) n'y voie passer aucun log applicatif.
+CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y
+
+# --- Zigbee ----------------------------------------------------------------
+CONFIG_ZB_ENABLED=y
+CONFIG_ZB_RADIO_NATIVE=y
+# Router par défaut (voir sdkconfig.defaults.zed pour End Device)
+CONFIG_ZB_ZCZR=y
+
+# --- Divers -----------------------------------------------------------------
+CONFIG_FREERTOS_HZ=1000
+CONFIG_ESP_TASK_WDT_TIMEOUT_S=10
