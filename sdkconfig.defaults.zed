@@ -1,4 +1,4 @@
 # Surcharge optionnelle : compile le firmware en Zigbee End Device.
-# Usage : idf.py -D SDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.defaults.zed" \
-#                -B build-zed -D SDKCONFIG=sdkconfig.zed build
+# Usage : idf.py -B build-zed -D SDKCONFIG=build-zed/sdkconfig \
+#   -D SDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.defaults.zed" build
 CONFIG_ZB_ZED=y

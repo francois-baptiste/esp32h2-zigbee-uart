@@ -1,0 +1,5 @@
+# Surcharge optionnelle : Zigbee Router qui rejoint un réseau existant
+# (LiXee-Box, Zigbee2MQTT, ZHA...) au lieu de former le sien.
+# Usage : idf.py -B build-router -D SDKCONFIG=build-router/sdkconfig \
+#   -D SDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.defaults.router" build
+CONFIG_APP_ZB_ROLE_ROUTER=y

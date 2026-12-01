@@ -1,5 +1,65 @@
 menu "H2 Zigbee -> UART bridge"
 
+    menu "Zigbee role and network"
+        choice APP_ZB_ROLE
+            prompt "Zigbee role (Coordinator/Router; End Device = set ZB_ZED instead)"
+            depends on ZB_ZCZR
+            default APP_ZB_ROLE_COORDINATOR
+            help
+                Coordinator: forms and manages its own standalone network
+                (Trust Center), no external gateway needed.
+                Router: joins an existing network (e.g. a LiXee-Box, Z2M...).
+                End Device: select "Zigbee End Device" in the Zigbee menu
+                (sdkconfig.defaults.zed), which links the ZED stack.
+
+            config APP_ZB_ROLE_COORDINATOR
+                bool "Coordinator (standalone network)"
+            config APP_ZB_ROLE_ROUTER
+                bool "Router (join an existing network)"
+        endchoice
+
+        config APP_ZB_CHANNEL
+            int "Channel to form/join (0 = automatic, 11..26)"
+            range 0 26
+            default 0
+            help
+                0 lets the stack scan channels 11-26 (energy scan when
+                forming). Set a fixed channel (e.g. 15, 20 or 25) to keep
+                away from Wi-Fi or another Zigbee network.
+
+        config APP_MAX_CHILDREN
+            int "Max direct children (Coordinator/Router)"
+            range 1 64
+            default 16
+            depends on ZB_ZCZR
+
+        config APP_PERMIT_JOIN_ON_BOOT
+            bool "Open permit-join automatically at boot (Coordinator)"
+            default y
+            depends on APP_ZB_ROLE_COORDINATOR
+
+        config APP_PERMIT_JOIN_SECONDS
+            int "Default permit-join duration (s)"
+            range 1 254
+            default 180
+            depends on ZB_ZCZR
+            help
+                Used at boot (if enabled), by a short BOOT-button press and by
+                {"cmd":"permit_join"} without explicit duration.
+    endmenu
+
+    menu "BOOT button"
+        config APP_BUTTON_ENABLE
+            bool "Use the BOOT button (short: permit-join, 10 s: factory reset)"
+            default y
+
+        config APP_BUTTON_GPIO
+            int "BOOT button GPIO (active low)"
+            range 0 27
+            default 9
+            depends on APP_BUTTON_ENABLE
+    endmenu
+
     menu "UART link (Heltec / OpenFrisquetVisio)"
         config APP_UART_PORT
             int "UART port number"

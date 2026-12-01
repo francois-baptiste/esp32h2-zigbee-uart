@@ -15,8 +15,11 @@ CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y
 # --- Zigbee ----------------------------------------------------------------
 CONFIG_ZB_ENABLED=y
 CONFIG_ZB_RADIO_NATIVE=y
-# Router par défaut (voir sdkconfig.defaults.zed pour End Device)
+# Pile ZC/ZR. Rôle par défaut : Coordinateur autonome (réseau propre).
+#   Router      -> sdkconfig.defaults.router
+#   End Device  -> sdkconfig.defaults.zed
 CONFIG_ZB_ZCZR=y
+CONFIG_APP_ZB_ROLE_COORDINATOR=y
 
 # --- Divers -----------------------------------------------------------------
 CONFIG_FREERTOS_HZ=1000

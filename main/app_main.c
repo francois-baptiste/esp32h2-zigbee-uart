@@ -1,12 +1,14 @@
 /*
  * ESP32-H2 SuperMini — Zigbee temperature receiver -> UART JSON bridge
  *
- * - Joins an existing Zigbee 3.0 network as Router (default) or End Device
- *   (CONFIG_ZB_ZED, see sdkconfig.defaults.zed).
+ * - Zigbee 3.0 role (menuconfig / sdkconfig.defaults*):
+ *     * Coordinator (default): forms and manages its own standalone network
+ *       with a random network key, permit-join at boot / UART / BOOT button;
+ *     * Router: joins an existing network (sdkconfig.defaults.router);
+ *     * End Device: CONFIG_ZB_ZED (sdkconfig.defaults.zed).
  * - Endpoint 1 exposes Temperature Measurement (0x0402):
  *     * client role : receives attribute reports from bound sensors;
- *     * server role : mirrors the last received value (readable/reportable
- *       by the coordinator).
+ *     * server role : mirrors the last received value (readable/reportable).
  * - Optionally auto-discovers 0x0402 sensors (Match_Desc), binds them to
  *   our endpoint and configures their reporting.
  * - Every received MeasuredValue is written to UART1 as one JSON line:
@@ -15,11 +17,15 @@
 
 #include <stdio.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
+#include "driver/gpio.h"
 #include "esp_check.h"
 #include "esp_log.h"
+#include "esp_random.h"
 #include "esp_zigbee_core.h"
+#include "esp_zigbee_secur.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "nvs_flash.h"
@@ -40,8 +46,25 @@ static const char *TAG = "h2_zb_uart";
 
 #if CONFIG_ZB_ZED
 #define APP_ROLE_STR          "end_device"
+#define APP_IS_COORDINATOR    0
+#elif CONFIG_APP_ZB_ROLE_COORDINATOR
+#define APP_ROLE_STR          "coordinator"
+#define APP_IS_COORDINATOR    1
 #else
 #define APP_ROLE_STR          "router"
+#define APP_IS_COORDINATOR    0
+#endif
+
+#ifdef CONFIG_APP_PERMIT_JOIN_SECONDS
+#define APP_PJ_DEFAULT_S CONFIG_APP_PERMIT_JOIN_SECONDS
+#else
+#define APP_PJ_DEFAULT_S 180
+#endif
+
+#if CONFIG_APP_ZB_CHANNEL
+#define APP_CHANNEL_MASK      (1UL << CONFIG_APP_ZB_CHANNEL)
+#else
+#define APP_CHANNEL_MASK      ESP_ZB_TRANSCEIVER_ALL_CHANNELS_MASK
 #endif
 
 #define MANUFACTURER_NAME     "\x03" "DIY"
@@ -240,16 +263,61 @@ static void find_all_sensors_cb(uint8_t param)
 /* Commissioning / signals                                                  */
 /* ------------------------------------------------------------------------ */
 
+static volatile bool s_network_up;         /* formed (ZC) or joined (ZR/ZED) */
+static volatile TickType_t s_pj_until;     /* tick at which permit-join closes */
+
 static void bdb_start_cb(uint8_t mode_mask)
 {
     ESP_RETURN_VOID_ON_ERROR(esp_zb_bdb_start_top_level_commissioning(mode_mask), TAG,
                              "Failed to start commissioning");
 }
 
+#if CONFIG_ZB_ZCZR
+/* Open (seconds > 0) or close (0) the network for joining.
+ * Must run in the Zigbee task or with the Zigbee lock held. */
+static esp_err_t app_permit_join(uint8_t seconds)
+{
+    esp_err_t err = seconds ? esp_zb_bdb_open_network(seconds) : esp_zb_bdb_close_network();
+    ESP_LOGI(TAG, "Permit-join %s (%u s): %s", seconds ? "open" : "close", seconds,
+             esp_err_to_name(err));
+    return err;
+}
+
+#if CONFIG_APP_PERMIT_JOIN_ON_BOOT
+static void permit_join_cb(uint8_t seconds)
+{
+    app_permit_join(seconds);
+}
+#endif
+#endif
+
+static uint32_t permit_join_remaining_s(void)
+{
+    TickType_t now = xTaskGetTickCount();
+    TickType_t until = s_pj_until;
+    return ((int32_t)(until - now) > 0) ? (until - now) / configTICK_RATE_HZ : 0;
+}
+
+#if APP_IS_COORDINATOR
+/* Never form a network with a predictable key: draw a fresh 128-bit key. */
+static void set_random_network_key(void)
+{
+    uint8_t key[16];
+    esp_fill_random(key, sizeof(key));
+    esp_err_t err = esp_zb_secur_network_key_set(key);
+    memset(key, 0, sizeof(key));
+    ESP_LOGI(TAG, "Random network key %s", err == ESP_OK ? "installed" : esp_err_to_name(err));
+}
+#endif
+
 static void on_network_ready(void)
 {
-    ESP_LOGI(TAG, "On network: PAN 0x%04x, channel %d, short 0x%04x", esp_zb_get_pan_id(),
-             esp_zb_get_current_channel(), esp_zb_get_short_address());
+    s_network_up = true;
+    ESP_LOGI(TAG, "Network up (%s): PAN 0x%04x, channel %d, short 0x%04x", APP_ROLE_STR,
+             esp_zb_get_pan_id(), esp_zb_get_current_channel(), esp_zb_get_short_address());
+#if CONFIG_APP_PERMIT_JOIN_ON_BOOT
+    esp_zb_scheduler_alarm(permit_join_cb, CONFIG_APP_PERMIT_JOIN_SECONDS, 100);
+#endif
 #if CONFIG_APP_AUTO_BIND
     esp_zb_scheduler_alarm(find_all_sensors_cb, 0, 5000);
 #endif
@@ -273,21 +341,56 @@ void esp_zb_app_signal_handler(esp_zb_app_signal_t *signal_struct)
             ESP_LOGW(TAG, "Stack init failed (%s), retrying", esp_err_to_name(err));
             esp_zb_scheduler_alarm(bdb_start_cb, ESP_ZB_BDB_MODE_INITIALIZATION, 1000);
         } else if (esp_zb_bdb_is_factory_new()) {
-            ESP_LOGI(TAG, "Factory new: start network steering (open permit-join on coordinator)");
+#if APP_IS_COORDINATOR
+            ESP_LOGI(TAG, "Factory new: forming a new standalone network");
+            set_random_network_key();
+            esp_zb_bdb_start_top_level_commissioning(ESP_ZB_BDB_MODE_NETWORK_FORMATION);
+#else
+            ESP_LOGI(TAG, "Factory new: network steering (open permit-join on the coordinator)");
             esp_zb_bdb_start_top_level_commissioning(ESP_ZB_BDB_MODE_NETWORK_STEERING);
+#endif
         } else {
-            ESP_LOGI(TAG, "Rebooted, rejoined existing network");
+            ESP_LOGI(TAG, "Rebooted on the stored network");
             on_network_ready();
         }
         break;
 
+    case ESP_ZB_BDB_SIGNAL_FORMATION:
+        if (err == ESP_OK) {
+            esp_zb_ieee_addr_t ext;
+            esp_zb_get_extended_pan_id(ext);
+            ESP_LOGI(TAG, "Network formed: ext PAN %02x%02x%02x%02x%02x%02x%02x%02x", ext[7],
+                     ext[6], ext[5], ext[4], ext[3], ext[2], ext[1], ext[0]);
+            on_network_ready();
+        } else {
+            ESP_LOGW(TAG, "Formation failed (%s), retrying in 1 s", esp_err_to_name(err));
+            esp_zb_scheduler_alarm(bdb_start_cb, ESP_ZB_BDB_MODE_NETWORK_FORMATION, 1000);
+        }
+        break;
+
     case ESP_ZB_BDB_SIGNAL_STEERING:
+#if APP_IS_COORDINATOR
+        ESP_LOGI(TAG, "Steering finished (%s)", esp_err_to_name(err));
+#else
         if (err == ESP_OK) {
             ESP_LOGI(TAG, "Joined network");
             on_network_ready();
         } else {
             ESP_LOGI(TAG, "Steering failed (%s), retrying in 5 s", esp_err_to_name(err));
             esp_zb_scheduler_alarm(bdb_start_cb, ESP_ZB_BDB_MODE_NETWORK_STEERING, 5000);
+        }
+#endif
+        break;
+
+    case ESP_ZB_NWK_SIGNAL_PERMIT_JOIN_STATUS:
+        if (err == ESP_OK) {
+            uint8_t secs = *(uint8_t *)esp_zb_app_signal_get_params(p_sg_p);
+            s_pj_until = xTaskGetTickCount() + pdMS_TO_TICKS((uint32_t)secs * 1000);
+            if (secs) {
+                ESP_LOGI(TAG, "Network 0x%04x OPEN for joining (%u s)", esp_zb_get_pan_id(), secs);
+            } else {
+                ESP_LOGI(TAG, "Network 0x%04x closed for joining", esp_zb_get_pan_id());
+            }
         }
         break;
 
@@ -300,9 +403,27 @@ void esp_zb_app_signal_handler(esp_zb_app_signal_t *signal_struct)
         break;
     }
 
+    case ESP_ZB_ZDO_SIGNAL_DEVICE_AUTHORIZED: {
+        esp_zb_zdo_signal_device_authorized_params_t *p = esp_zb_app_signal_get_params(p_sg_p);
+        ESP_LOGI(TAG, "Device 0x%04x authorized (type %u, status %u)", p->short_addr,
+                 p->authorization_type, p->authorization_status);
+        break;
+    }
+
+    case ESP_ZB_ZDO_SIGNAL_LEAVE_INDICATION: {
+        esp_zb_zdo_signal_leave_indication_params_t *p = esp_zb_app_signal_get_params(p_sg_p);
+        ESP_LOGI(TAG, "Device 0x%04x left the network (rejoin=%u)", p->short_addr, p->rejoin);
+        break;
+    }
+
     case ESP_ZB_ZDO_SIGNAL_LEAVE:
+#if APP_IS_COORDINATOR
+        ESP_LOGW(TAG, "Leave signal received by the coordinator");
+#else
+        s_network_up = false;
         ESP_LOGW(TAG, "Left network, restarting steering");
         esp_zb_scheduler_alarm(bdb_start_cb, ESP_ZB_BDB_MODE_NETWORK_STEERING, 1000);
+#endif
         break;
 
     default:
@@ -313,39 +434,159 @@ void esp_zb_app_signal_handler(esp_zb_app_signal_t *signal_struct)
 }
 
 /* ------------------------------------------------------------------------ */
+/* Local actions (shared by UART commands and the BOOT button)              */
+/* ------------------------------------------------------------------------ */
+
+static void do_factory_reset(void)
+{
+    ESP_LOGW(TAG, "Factory reset: leaving network and erasing Zigbee storage");
+    esp_zb_lock_acquire(portMAX_DELAY);
+    esp_zb_factory_reset(); /* erases zb_storage and reboots */
+    esp_zb_lock_release();
+}
+
+/* Returns ESP_OK, ESP_ERR_INVALID_STATE (no network) or ESP_ERR_NOT_SUPPORTED (ZED). */
+static esp_err_t do_permit_join(uint8_t seconds)
+{
+#if CONFIG_ZB_ZCZR
+    if (!s_network_up) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    esp_zb_lock_acquire(portMAX_DELAY);
+    esp_err_t err = app_permit_join(seconds);
+    esp_zb_lock_release();
+    return err;
+#else
+    (void)seconds;
+    return ESP_ERR_NOT_SUPPORTED;
+#endif
+}
+
+/* ------------------------------------------------------------------------ */
 /* UART commands (Heltec -> H2)                                             */
 /* ------------------------------------------------------------------------ */
 
+static const char *skip_ws(const char *p)
+{
+    while (*p == ' ' || *p == '\t') {
+        p++;
+    }
+    return p;
+}
+
+/* Find "key" : and return a pointer to the value (whitespace skipped). */
+static const char *json_value(const char *line, const char *key)
+{
+    char pat[24];
+    snprintf(pat, sizeof(pat), "\"%s\"", key);
+    const char *p = strstr(line, pat);
+    if (!p) {
+        return NULL;
+    }
+    p = skip_ws(p + strlen(pat));
+    return (*p == ':') ? skip_ws(p + 1) : NULL;
+}
+
+static bool json_cmd_is(const char *line, const char *cmd)
+{
+    const char *v = json_value(line, "cmd");
+    size_t n = strlen(cmd);
+    return v && v[0] == '"' && strncmp(v + 1, cmd, n) == 0 && v[n + 1] == '"';
+}
+
 static void on_uart_line(const char *line)
 {
-    char out[128];
+    char out[160];
 
-    if (strstr(line, "\"cmd\":\"status\"")) {
+    line = skip_ws(line);
+    if (line[0] != '{') {
+        /* Not JSON (boot banner of the peer, noise...): ignore silently. */
+        ESP_LOGD(TAG, "Ignoring non-JSON line");
+        return;
+    }
+
+    if (json_cmd_is(line, "status")) {
         esp_zb_lock_acquire(portMAX_DELAY);
-        bool joined = esp_zb_bdb_dev_joined();
+        bool up = s_network_up || esp_zb_bdb_dev_joined();
         uint16_t pan = esp_zb_get_pan_id();
         uint8_t ch = esp_zb_get_current_channel();
         uint16_t sa = esp_zb_get_short_address();
         esp_zb_lock_release();
-        if (joined) {
+        if (up) {
             snprintf(out, sizeof(out),
-                     "{\"status\":\"joined\",\"role\":\"%s\",\"pan\":\"0x%04X\",\"ch\":%u,\"addr\":\"0x%04X\"}",
-                     APP_ROLE_STR, pan, ch, sa);
+                     "{\"status\":\"joined\",\"role\":\"%s\",\"pan\":\"0x%04X\",\"ch\":%u,"
+                     "\"addr\":\"0x%04X\",\"permit_join\":%lu}",
+                     APP_ROLE_STR, pan, ch, sa, (unsigned long)permit_join_remaining_s());
         } else {
-            snprintf(out, sizeof(out), "{\"status\":\"searching\",\"role\":\"%s\"}",
-                     APP_ROLE_STR);
+            snprintf(out, sizeof(out), "{\"status\":\"%s\",\"role\":\"%s\"}",
+                     APP_IS_COORDINATOR ? "forming" : "searching", APP_ROLE_STR);
         }
         uart_link_send_line(out);
-    } else if (strstr(line, "\"cmd\":\"factory_reset\"")) {
+    } else if (json_cmd_is(line, "permit_join")) {
+        long secs = APP_PJ_DEFAULT_S;
+        const char *d = json_value(line, "duration");
+        if (d) {
+            secs = strtol(d, NULL, 10);
+        }
+        secs = secs < 0 ? 0 : (secs > 254 ? 254 : secs);
+        esp_err_t err = do_permit_join((uint8_t)secs);
+        if (err == ESP_OK) {
+            snprintf(out, sizeof(out), "{\"status\":\"permit_join\",\"duration\":%ld}", secs);
+        } else if (err == ESP_ERR_INVALID_STATE) {
+            snprintf(out, sizeof(out), "{\"error\":\"not_on_network\"}");
+        } else if (err == ESP_ERR_NOT_SUPPORTED) {
+            snprintf(out, sizeof(out), "{\"error\":\"unsupported_role\"}");
+        } else {
+            snprintf(out, sizeof(out), "{\"error\":\"permit_join_failed\"}");
+        }
+        uart_link_send_line(out);
+    } else if (json_cmd_is(line, "factory_reset")) {
         uart_link_send_line("{\"status\":\"factory_reset\"}");
         vTaskDelay(pdMS_TO_TICKS(50)); /* let the line leave the FIFO */
-        esp_zb_lock_acquire(portMAX_DELAY);
-        esp_zb_factory_reset(); /* erases zb_storage and reboots */
-        esp_zb_lock_release();
+        do_factory_reset();
     } else {
         uart_link_send_line("{\"error\":\"unknown_cmd\"}");
     }
 }
+
+/* ------------------------------------------------------------------------ */
+/* BOOT button: short press = permit-join, hold 10 s = factory reset         */
+/* ------------------------------------------------------------------------ */
+
+#if CONFIG_APP_BUTTON_ENABLE
+#define BTN_POLL_MS        50
+#define BTN_SHORT_MIN_MS   100
+#define BTN_LONG_MS        10000
+
+static void button_task(void *arg)
+{
+    const gpio_config_t io = {
+        .pin_bit_mask = 1ULL << CONFIG_APP_BUTTON_GPIO,
+        .mode = GPIO_MODE_INPUT,
+        .pull_up_en = GPIO_PULLUP_ENABLE,
+    };
+    ESP_ERROR_CHECK(gpio_config(&io));
+
+    uint32_t held = 0;
+    for (;;) {
+        vTaskDelay(pdMS_TO_TICKS(BTN_POLL_MS));
+        if (gpio_get_level(CONFIG_APP_BUTTON_GPIO) == 0) {
+            held += BTN_POLL_MS;
+            if (held == 3000) {
+                ESP_LOGW(TAG, "BOOT held: keep holding 7 s more for factory reset");
+            } else if (held == BTN_LONG_MS) {
+                do_factory_reset();
+            }
+            continue;
+        }
+        if (held >= BTN_SHORT_MIN_MS && held < BTN_LONG_MS) {
+            esp_err_t err = do_permit_join(APP_PJ_DEFAULT_S);
+            ESP_LOGI(TAG, "BOOT short press -> permit-join: %s", esp_err_to_name(err));
+        }
+        held = 0;
+    }
+}
+#endif
 
 /* ------------------------------------------------------------------------ */
 /* Device model + startup                                                   */
@@ -407,17 +648,17 @@ static void zigbee_task(void *arg)
     };
 #else
     esp_zb_cfg_t cfg = {
-        .esp_zb_role = ESP_ZB_DEVICE_TYPE_ROUTER,
+        .esp_zb_role = APP_IS_COORDINATOR ? ESP_ZB_DEVICE_TYPE_COORDINATOR : ESP_ZB_DEVICE_TYPE_ROUTER,
         .install_code_policy = false,
         .nwk_cfg.zczr_cfg = {
-            .max_children = 10,
+            .max_children = CONFIG_APP_MAX_CHILDREN,
         },
     };
 #endif
     esp_zb_init(&cfg);
     ESP_ERROR_CHECK(esp_zb_device_register(create_endpoints()));
     esp_zb_core_action_handler_register(zb_action_handler);
-    ESP_ERROR_CHECK(esp_zb_set_primary_network_channel_set(ESP_ZB_TRANSCEIVER_ALL_CHANNELS_MASK));
+    ESP_ERROR_CHECK(esp_zb_set_primary_network_channel_set(APP_CHANNEL_MASK));
     ESP_ERROR_CHECK(esp_zb_start(false));
     esp_zb_stack_main_loop();
     vTaskDelete(NULL);
@@ -425,8 +666,7 @@ static void zigbee_task(void *arg)
 
 void app_main(void)
 {
-    ESP_LOGI(TAG, "ESP32-H2 Zigbee -> UART bridge (%s)",
-             APP_ROLE_STR);
+    ESP_LOGI(TAG, "ESP32-H2 Zigbee -> UART bridge (role: %s)", APP_ROLE_STR);
 
     esp_err_t err = nvs_flash_init();
     if (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
@@ -444,4 +684,7 @@ void app_main(void)
     ESP_ERROR_CHECK(esp_zb_platform_config(&platform));
 
     xTaskCreate(zigbee_task, "zigbee_main", 4096, NULL, 5, NULL);
+#if CONFIG_APP_BUTTON_ENABLE
+    xTaskCreate(button_task, "boot_btn", 2560, NULL, 4, NULL);
+#endif
 }
