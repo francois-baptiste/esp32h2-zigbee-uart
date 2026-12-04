@@ -1,11 +1,15 @@
 # esp32h2-zigbee-uart
 
-Firmware ESP-IDF pour **ESP32-H2 SuperMini** : la carte est le **coordinateur Zigbee 3.0 autonome** de son propre réseau. Les sondes de température s'appairent directement sur l'H2, sans LiXee-Box ni autre passerelle. L'H2 reçoit leurs mesures (cluster ZCL `0x0402`, *Temperature Measurement*) et les retransmet en **UART, une ligne JSON par mesure**, vers un **Heltec WiFi LoRa 32 V3** (ESP32-S3) qui exécute OpenFrisquetVisio.
+Firmware ESP-IDF pour **ESP32-H2 SuperMini** : la carte est le **coordinateur Zigbee 3.0 autonome, multi-sondes** de son propre réseau, en remplacement complet d'une LiXee-Box. Les sondes s'appairent directement sur l'H2. Il reçoit leurs mesures et les retransmet en **UART, une ligne JSON par mesure**, vers un **Heltec WiFi LoRa 32 V3** (ESP32-S3) qui exécute OpenFrisquetVisio :
+
+- température (`0x0402`), humidité (`0x0405`), pression (`0x0403`), batterie (`0x0001`) ;
+- chaque sonde est identifiée par son **adresse IEEE** (64 bits, immuable), en plus de son adresse réseau courte, qui peut changer ;
+- fabricant et modèle (`0x0000` Basic) sont lus à l'appairage. Une table d'au plus 16 appareils est conservée en NVS.
 
 ```
- Sondes Zigbee ──(rapports 0x0402)──► ESP32-H2 SuperMini ──UART1 115200──► Heltec V3 (OpenFrisquetVisio)
-                                      Coordinateur (PAN propre)
-                                      {"temp":20.5,"unit":"C"}\n
+ Sondes Zigbee ──(rapports ZCL)──► ESP32-H2 SuperMini ──UART1 115200──► Heltec V3 (OpenFrisquetVisio)
+                                   Coordinateur (PAN propre)
+     {"ieee":"00158d0001234567","src":"0xF5CE","ep":1,"temp":21.6,"unit":"C"}\n
 ```
 
 Le rôle reste modifiable : **Router** pour rejoindre un réseau existant (LiXee-Box, Zigbee2MQTT, ZHA…) ou **End Device** (voir [Changer de rôle](#changer-de-rôle)).
@@ -42,21 +46,22 @@ Un **appui long de 10 s sur BOOT** fait un *factory reset* : l'H2 oublie le rés
 
 > Le canal choisi au premier démarrage s'affiche dans les logs (`Network up (coordinator): PAN 0x…, channel …`). Pour le fixer (par ex. 15, 20 ou 25, loin du Wi-Fi), règle *Channel* dans `idf.py menuconfig`, puis fais un `factory_reset`.
 
-### Appairer une sonde de température
+### Appairer une sonde
 
 1. Ouvre le permit-join : redémarre l'H2, ou fais un appui court sur BOOT, ou envoie `{"cmd":"permit_join"}`. Les logs affichent `Network 0x…. OPEN for joining (180 s)`.
 2. Mets la sonde en mode appairage, en suivant sa notice (en général, appui long sur son bouton jusqu'au clignotement). Si elle était appairée à la LiXee-Box, elle doit d'abord la quitter : le reset de la sonde suffit.
-3. L'H2 fait alors automatiquement, ce qui apparaît dans les logs :
-   - `Device 0x…. authorized` puis `Device announce 0x….` ;
-   - `Found 0x0402 server at 0x…./1, binding...` : *Match_Desc* sur le cluster `0x0402` ;
-   - `Bound sensor 0x…./1 (0x0402) to endpoint 1` : binding sonde → H2 endpoint 1 ;
-   - *Configure Reporting* : min 10 s, max 300 s, Δ 0,10 °C ;
-   - lecture immédiate de la température, puis une ligne `{"temp":…}` sur l'UART.
-4. Garde la sonde **près de l'H2 et réveillée** pendant ces quelques secondes (appuie brièvement sur son bouton si besoin). Les sondes sur pile dorment vite et peuvent rater le binding. Dans ce cas, refais l'appairage.
+3. Au *Device Announce*, l'H2 enregistre l'IEEE de la sonde, émet `{"event":"device_joined",…}` sur l'UART et lance son **interview**, visible dans les logs :
+   - lecture immédiate de `manufacturer` et `model` (Basic, endpoint 1), pendant que la sonde est encore réveillée ;
+   - `Active_EP_req`, puis `Simple_Desc_req` sur chaque endpoint, pour savoir quels clusters la sonde expose (`0xf5ce endpoints: temp=1 hum=1 press=0 power=1 basic=1`) ;
+   - pour **chaque cluster présent seulement** : `Bind_req` (sonde → H2 endpoint 1), *Configure Reporting*, puis lecture de la valeur ;
+   - `Interview of … complete`, puis `{"event":"device_ready",…}` sur l'UART.
+4. Garde la sonde **près de l'H2 et réveillée** pendant ces quelques secondes (appuie brièvement sur son bouton si besoin).
 
-Les sondes qui envoient d'office leurs rapports au coordinateur (endpoint 1) sont aussi prises en compte, même sans binding.
+**Sondes sur pile (Sleepy End Devices).** Les requêtes sont envoyées une par une, chacune avec un délai de garde de 20 s. Une sonde qui se rendort en cours d'interview n'est pas perdue : sa table reste marquée « non prête » (`"ready":false`). L'interview est relancée automatiquement la prochaine fois que la sonde envoie un rapport, donc quand elle est réveillée, au plus une fois toutes les 10 min. Une sonde qui ne gère qu'une partie des clusters (température seule, par exemple) est configurée pour ceux-là seulement.
 
-> Compatibilité : les sondes qui respectent le standard ZCL (`0x0402` avec *Configure Reporting*, par ex. Sonoff SNZB-02, la plupart des Tuya, Philips/Hue…) fonctionnent directement. Certaines sondes Xiaomi/Aqara ont des comportements propriétaires (rapports spécifiques, tendance à quitter un réseau qu'elles « n'aiment pas ») : à tester au cas par cas.
+Les sondes qui envoient d'office leurs rapports au coordinateur (endpoint 1) sont aussi prises en compte, même sans binding. Les sondes appairées avec un ancien firmware sont reprises sans réappairage : leur IEEE est retrouvée dans la table de voisins ou d'adresses de la pile, et leur interview se fait au premier rapport reçu.
+
+> Compatibilité : les sondes qui respectent le standard ZCL (*Configure Reporting*, par ex. Sonoff SNZB-02, la plupart des Tuya, Philips/Hue…) fonctionnent directement. Certaines sondes Xiaomi/Aqara ont des comportements propriétaires (rapports spécifiques, tendance à quitter un réseau qu'elles « n'aiment pas ») : à tester au cas par cas.
 
 ## Protocole série
 
@@ -64,51 +69,120 @@ UART 115200 bauds, 8N1, sans contrôle de flux. Texte ASCII, **un objet JSON par
 
 ### H2 → Heltec : mesures
 
+Chaque ligne de mesure commence par l'identité de la sonde, puis porte **une** grandeur :
+
 ```json
-{"temp":20.5,"unit":"C"}
+{"ieee":"00158d0001234567","src":"0xF5CE","ep":1,"temp":21.6,"unit":"C"}
+{"ieee":"00158d0001234567","src":"0xF5CE","ep":1,"hum":48.2}
+{"ieee":"00158d0001234567","src":"0xF5CE","ep":1,"press":1013}
+{"ieee":"00158d0001234567","src":"0xF5CE","ep":1,"batt":92,"volt":3000}
 ```
 
-- `temp` : nombre décimal en °C, avec la résolution de la sonde (0,01 °C max), par ex. `21.34`, `-0.5`, `20.0`.
-- Une ligne est émise à chaque rapport d'attribut ou réponse de lecture `MeasuredValue` reçue, quelle que soit la sonde.
-- Les valeurs invalides (`0x8000`) ne sont pas transmises.
-- Option `CONFIG_APP_JSON_INCLUDE_SOURCE` (désactivée par défaut) pour distinguer plusieurs sondes :
-  `{"temp":20.5,"unit":"C","src":"0x1A2B","ep":1}`
+| Champ | Type | Signification |
+|-------|------|---------------|
+| `ieee` | chaîne, 16 hex minuscules | **identifiant permanent** de la sonde (MSB en premier, comme Zigbee2MQTT sans `0x`). Vaut `null` dans le cas rare où l'IEEE n'est pas encore résolue (une requête `IEEE_addr_req` est alors en cours) |
+| `src` | chaîne `"0xNNNN"` | adresse réseau courte actuelle (**peut changer** après un réappairage) |
+| `ep` | entier | endpoint de la sonde qui a émis la valeur |
+| `temp` + `unit` | nombre (°C, ≤ 2 décimales) + `"C"` | `0x0402` MeasuredValue / 100, par ex. `21.34`, `-0.5`, `20.0`. Format inchangé : un parseur qui ne lit que `temp` continue de fonctionner |
+| `hum` | nombre (%, ≤ 2 décimales) | `0x0405` MeasuredValue / 100, par ex. `48.2` |
+| `press` | entier (hPa) | `0x0403` MeasuredValue (0,1 kPa = 1 hPa) |
+| `batt` | entier 0–100 (%) | `0x0001` attribut `0x0021` / 2 |
+| `volt` | entier (mV) | `0x0001` attribut `0x0020` × 100 |
 
-L'H2 n'émet **aucune autre ligne spontanée** : seulement les mesures, et les réponses aux commandes.
+- Une ligne est émise à chaque rapport d'attribut ou réponse de lecture reçue, quelle que soit la sonde.
+- `batt` et `volt` sont regroupés sur une même ligne quand ils arrivent ensemble ; l'un ou l'autre peut manquer selon la sonde.
+- Les valeurs invalides (`0x8000`, `0xFFFF`, `0xFF`) ne sont pas transmises.
+- Reporting demandé aux sondes :
+  - mesures : min 10 s, max 300 s, Δ 0,10 °C / 1 % HR / 1 hPa ;
+  - batterie : min 1 h, max 12 h.
+
+### H2 → Heltec : événements
+
+| Ligne | Quand |
+|-------|-------|
+| `{"event":"device_joined","ieee":"…","src":"0x…"}` | une sonde rejoint ou réannonce le réseau |
+| `{"event":"device_ready","ieee":"…","src":"0x…","model":"…"}` | l'interview (binding + reporting) est terminée |
+| `{"event":"device_left","ieee":"…","src":"0x…"}` | une sonde a quitté le réseau, et elle est retirée de la table |
+
+Hormis les mesures, les événements et les réponses aux commandes, l'H2 n'émet aucune ligne spontanée. Côté Heltec, identifie chaque ligne **par sa clé** (`temp`/`hum`/`press`/`batt`, `event`, `device`, `status`, `error`), et ignore les clés inconnues.
+
+Toutes les lignes émises font **au plus 254 caractères** (+ `\n`) : un tampon de réception de 255 octets suffit côté Heltec.
 
 ### Heltec → H2 : commandes
 
-Les lignes qui ne commencent pas par `{` sont ignorées sans réponse (bannière de boot, bruit). Les espaces autour de `:` sont tolérés. Lignes de 127 caractères maximum.
+Les lignes qui ne commencent pas par `{` sont ignorées sans réponse (bannière de boot, bruit), tout comme les lignes JSON **sans clé `"cmd"`**. Un écho de nos propres lignes, par le Heltec ou par une boucle TX/RX, ne déclenche donc jamais de réponse. Les espaces autour de `:` sont tolérés. Lignes de 255 caractères maximum.
+
+Pour tester sans le Heltec, les mêmes commandes peuvent être tapées dans la console USB (`idf.py -p /dev/ttyACM0 monitor`). Les réponses partent sur l'UART1 et apparaissent dans les logs (`TX …`). Option *Also accept the JSON commands on the USB console*, activée par défaut.
 
 | Commande                                    | Réponse                                                                                                  |
 |---------------------------------------------|----------------------------------------------------------------------------------------------------------|
-| `{"cmd":"status"}`                          | `{"status":"joined","role":"coordinator","pan":"0xA818","ch":15,"addr":"0x0000","permit_join":142}`. `permit_join` = secondes restantes (0 = fermé). Avant la formation : `{"status":"forming","role":"coordinator"}` (en Router : `"searching"`) |
+| `{"cmd":"status"}`                          | `{"status":"joined","role":"coordinator","pan":"0xA818","ch":15,"addr":"0x0000","permit_join":142,"devices":1}`. `permit_join` = secondes restantes (0 = fermé), `devices` = appareils connus. Avant la formation : `{"status":"forming","role":"coordinator"}` (en Router : `"searching"`) |
+| `{"cmd":"devices"}`                         | **une ligne par appareil connu**, puis `{"status":"devices_end","count":N}` (voir ci-dessous)            |
 | `{"cmd":"permit_join"}`                     | `{"status":"permit_join","duration":180}`                                                                |
 | `{"cmd":"permit_join","duration":N}`        | `{"status":"permit_join","duration":N}`, N borné à 0–254, `0` ferme le réseau                          |
-| `{"cmd":"factory_reset"}`                   | `{"status":"factory_reset"}`, puis effacement du réseau, redémarrage et formation d'un nouveau réseau  |
+| `{"cmd":"factory_reset"}`                   | `{"status":"factory_reset"}`, puis effacement du réseau **et de la table d'appareils**, redémarrage et formation d'un nouveau réseau |
 | commande inconnue                           | `{"error":"unknown_cmd"}`                                                                                |
 
 Erreurs possibles de `permit_join` : `{"error":"not_on_network"}` (réseau pas encore formé ou rejoint), `{"error":"unsupported_role"}` (End Device), `{"error":"permit_join_failed"}`.
 
-### Exemple côté Heltec (Arduino / ESP32-S3)
+Exemple de réponse à `{"cmd":"devices"}` :
+
+```json
+{"device":{"ieee":"00158d0001234567","src":"0xF5CE","ep":1,"manuf":"eWeLink","model":"TH01","clusters":["temp","hum","batt"],"ready":true,"last_seen":42,"temp":21.6}}
+{"status":"devices_end","count":1}
+```
+
+| Champ | Signification |
+|-------|---------------|
+| `ieee`, `src` | identifiant permanent et adresse courte actuelle |
+| `ep` | premier endpoint « utile » de la sonde, `0` si encore inconnu |
+| `manuf`, `model` | Basic `0x0004` / `0x0005`, chaîne vide si pas encore lus (32 caractères max) |
+| `clusters` | clusters de mesure exposés par la sonde, parmi `temp`, `hum`, `press`, `batt` |
+| `ready` | `true` quand l'interview est terminée (binding + reporting configurés) |
+| `last_seen` | secondes depuis la dernière trame reçue, `null` si rien depuis le démarrage de l'H2 |
+| `temp` | dernière température reçue depuis le démarrage, absente sinon |
+
+### Exemple côté Heltec (Arduino / ESP32-S3, ArduinoJson v7)
+
+Lecture **non bloquante** (pas de `readStringUntil()`, qui bloquerait `loop()`), une sonde identifiée par son IEEE :
 
 ```cpp
-// Remplace RX_PIN / TX_PIN par deux GPIO libres du Heltec V3.
-constexpr int RX_PIN = /* GPIO relié au GPIO24 du H2 */ 0;
-constexpr int TX_PIN = /* GPIO relié au GPIO23 du H2 */ 0;
+#include <ArduinoJson.h>
+
+constexpr int RX_PIN = 47;                    // <- GPIO24 de l'H2 (à adapter)
+constexpr int TX_PIN = 48;                    // -> GPIO23 de l'H2 (à adapter)
+const char *ROOM_SENSOR = "00158d0001234567"; // IEEE de la sonde d'ambiance
+
+static char buf[256];
+static size_t len = 0;
+
+void handleLine(const char *line) {
+  if (line[0] != '{') return;                 // boot ROM de l'H2, bruit
+  JsonDocument doc;
+  if (deserializeJson(doc, line)) return;     // ligne tronquée -> ignorée
+  const char *ieee = doc["ieee"] | "";
+  if (doc["temp"].is<float>() && strcmp(ieee, ROOM_SENSOR) == 0) {
+    float t = doc["temp"];                    // -> température ambiante
+  } else if (doc["hum"].is<float>()) {
+    // humidité de la sonde `ieee`
+  } else if (doc["batt"].is<int>()) {
+    // pile faible si doc["batt"] < 15
+  } else if (doc["device"].is<JsonObject>()) {
+    // réponse à {"cmd":"devices"} : doc["device"]["model"], ...
+  }
+}
 
 void setup() {
   Serial1.begin(115200, SERIAL_8N1, RX_PIN, TX_PIN);
-  Serial1.print("{\"cmd\":\"status\"}\n");       // optionnel
+  Serial1.print("{\"cmd\":\"devices\"}\n");   // liste des sondes connues
 }
 
 void loop() {
-  if (Serial1.available()) {
-    String line = Serial1.readStringUntil('\n');
-    line.trim();
-    if (!line.startsWith("{")) return;          // ignore le boot ROM de l'H2
-    // ArduinoJson : JsonDocument doc; deserializeJson(doc, line);
-    // if (doc["temp"].is<float>()) { float t = doc["temp"]; ... }
+  while (Serial1.available()) {
+    char c = Serial1.read();
+    if (c == '\r') continue;
+    if (c == '\n') { buf[len] = 0; if (len) handleLine(buf); len = 0; continue; }
+    if (len < sizeof(buf) - 1) buf[len++] = c;
   }
 }
 ```
@@ -120,14 +194,21 @@ void loop() {
 | Cluster | Rôle    | Usage                                                                  |
 |---------|---------|------------------------------------------------------------------------|
 | `0x0000` Basic | serveur | fabricant `DIY`, modèle `H2-TEMP-UART`                          |
+| `0x0000` Basic | client | reçoit `manufacturer` / `model` des sondes                       |
+| `0x0001` Power Configuration | client | batterie des sondes                                  |
 | `0x0003` Identify | serveur |                                                              |
 | `0x0402` Temperature Measurement | **client** | cible des bindings, reçoit les rapports des sondes |
-| `0x0402` Temperature Measurement | serveur | recopie la dernière valeur reçue (lisible/reportable)  |
+| `0x0402` Temperature Measurement | serveur | recopie la dernière température reçue (lisible/reportable) |
+| `0x0403` Pressure Measurement | client | cible des bindings                                    |
+| `0x0405` Relative Humidity Measurement | client | cible des bindings                           |
 
-Binding automatique (`CONFIG_APP_AUTO_BIND`, activé par défaut) :
-- à chaque *Device Announce* (une sonde qui rejoint ou réannonce), un *Match_Desc* `0x0402` est envoyé à cette sonde ;
-- au démarrage, un *Match_Desc* est diffusé à tous les appareils toujours à l'écoute ;
-- pour chaque sonde trouvée : `IEEE_addr_req` → `Bind_req` (sonde `0x0402` → H2 endpoint 1) → *Configure Reporting* → lecture de la valeur.
+Interview automatique (`CONFIG_APP_AUTO_BIND`, activé par défaut) :
+- à chaque *Device Announce* : `Active_EP_req` → `Simple_Desc_req` (chaque endpoint) → lecture Basic → pour chaque cluster présent, `Bind_req` (sonde → H2 endpoint 1) → *Configure Reporting* → lecture de la valeur ;
+- les interviews passent une par une (file d'attente), et une étape sans réponse est abandonnée au bout de 20 s ;
+- une sonde entendue mais pas encore « prête » est réinterviewée quand elle envoie un rapport, au plus une fois toutes les 10 min ;
+- au démarrage, un *Match_Desc* (`0x0402`/`0x0405`/`0x0403`) est diffusé à tous les appareils toujours à l'écoute, et la table des voisins est importée.
+
+Table des appareils : jusqu'à 16 entrées (`CONFIG_APP_MAX_DEVICES`, 32 au plus), stockées en NVS (espace `h2zb`). Elle contient l'IEEE, l'adresse courte actuelle, les endpoints par cluster, le fabricant et le modèle. Quand la table est pleine, l'appareil entendu le moins récemment est oublié. Les dernières valeurs mesurées restent en RAM seulement.
 
 ## Configuration (`idf.py menuconfig` → *H2 Zigbee -> UART bridge*)
 
@@ -139,8 +220,12 @@ Binding automatique (`CONFIG_APP_AUTO_BIND`, activé par défaut) :
 | Permit-join at boot / duration | oui / 180 s | ouverture automatique au démarrage |
 | BOOT button / GPIO | oui / 9 | appui court = permit-join, 10 s = factory reset |
 | UART port / TX / RX / baud | 1 / 24 / 23 / 115200 | liaison Heltec |
-| Include source in JSON | non | ajoute `src` et `ep` |
-| Auto-bind, reporting min/max/Δ | oui, 10 s / 300 s / 0,10 °C | |
+| Commands on USB console | oui | mêmes commandes depuis `idf.py monitor` (banc de test) |
+| Max devices remembered | 16 | taille de la table IEEE en NVS (≤ 32) |
+| Interview / auto-bind | oui | découverte, binding et reporting des sondes |
+| Reporting min / max | 10 s / 300 s | température, humidité, pression |
+| Δ température / humidité / pression | 0,10 °C / 1 % HR / 1 hPa | |
+| Reporting batterie min / max | 3600 s / 43200 s | |
 
 ## Build et flash
 
@@ -189,8 +274,9 @@ Passe la carte en mode bootloader :
 ├── sdkconfig.defaults.zed      surcharge : End Device
 ├── dependencies.lock           versions figées des composants Zigbee
 └── main/
-    ├── app_main.c              pile Zigbee, formation/permit-join, 0x0402, binding, bouton
-    ├── uart_link.c / .h        UART1 : émission JSON, réception des lignes
-    ├── Kconfig.projbuild       options (rôle, canal, permit-join, bouton, UART, reporting)
+    ├── app_main.c              pile Zigbee, formation/permit-join, interview, binding, commandes, bouton
+    ├── dev_table.c / .h        table des appareils (IEEE ↔ adresse courte, clusters, modèle) en NVS, formatage JSON
+    ├── uart_link.c / .h        UART1 : émission et réception des lignes
+    ├── Kconfig.projbuild       options (rôle, canal, permit-join, bouton, UART, table, reporting)
     └── idf_component.yml       dépendances esp-zigbee-lib / esp-zboss-lib
 ```

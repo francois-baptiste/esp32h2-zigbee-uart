@@ -12,12 +12,6 @@ typedef void (*uart_link_line_cb_t)(const char *line);
 
 esp_err_t uart_link_init(uart_link_line_cb_t on_line);
 
-/* Write one raw line ('\n' is appended). Thread-safe. */
+/* Write one raw line ('\n' is appended; lines are capped at 254 chars so
+ * that a 255-byte receive buffer on the Heltec always fits). Thread-safe. */
 void uart_link_send_line(const char *line);
-
-/*
- * Emit a temperature measurement.
- * raw_centi: ZCL MeasuredValue (int16, 0.01 degC).
- * src_short / src_ep are only printed when CONFIG_APP_JSON_INCLUDE_SOURCE=y.
- */
-void uart_link_send_temperature(int16_t raw_centi, uint16_t src_short, uint8_t src_ep);

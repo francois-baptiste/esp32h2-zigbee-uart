@@ -80,36 +80,61 @@ menu "H2 Zigbee -> UART bridge"
             int "Baud rate"
             default 115200
 
-        config APP_JSON_INCLUDE_SOURCE
-            bool "Add source address/endpoint to each JSON line"
-            default n
+        config APP_CONSOLE_COMMANDS
+            bool "Also accept the JSON commands on the USB console (bench tests)"
+            default y
+            depends on ESP_CONSOLE_USB_SERIAL_JTAG
             help
-                When enabled, lines become
-                {"temp":20.5,"unit":"C","src":"0x1A2B","ep":1}
-                instead of {"temp":20.5,"unit":"C"}.
+                Lines typed in "idf.py monitor" (e.g. {"cmd":"devices"}) are
+                handled like UART1 commands; replies go to UART1 and are
+                echoed in the log ("TX ...").
     endmenu
 
-    menu "Zigbee temperature binding"
+    menu "Zigbee sensors (binding / reporting)"
+        config APP_MAX_DEVICES
+            int "Max devices remembered (IEEE table in NVS)"
+            range 1 32
+            default 16
+
         config APP_AUTO_BIND
-            bool "Auto-discover 0x0402 sensors and bind them to this device"
+            bool "Interview joining devices, bind them and configure reporting"
             default y
             help
-                On join/reboot (broadcast) and on every device announce,
-                send a Match_Desc for the Temperature Measurement server
-                cluster, then bind matching sensors to our endpoint and
-                configure attribute reporting.
+                On every device announce (and for devices heard but not yet
+                set up), discover endpoints (Active_EP / Simple_Desc), read
+                Basic manufacturer/model, then bind 0x0402 temperature,
+                0x0405 humidity, 0x0403 pressure and 0x0001 battery to our
+                endpoint 1 and configure attribute reporting. At boot a
+                Match_Desc broadcast also catches always-on sensors.
 
         config APP_REPORT_MIN_INTERVAL
-            int "Reporting min interval (s)"
+            int "Measurement reporting min interval (s)"
             default 10
 
         config APP_REPORT_MAX_INTERVAL
-            int "Reporting max interval (s)"
+            int "Measurement reporting max interval (s)"
             default 300
 
         config APP_REPORT_CHANGE
-            int "Reportable change (0.01 degC units)"
+            int "Temperature reportable change (0.01 degC units)"
             default 10
+
+        config APP_REPORT_HUM_CHANGE
+            int "Humidity reportable change (0.01 %RH units)"
+            default 100
+
+        config APP_REPORT_PRESS_CHANGE
+            int "Pressure reportable change (hPa)"
+            default 1
+
+        config APP_REPORT_BATT_MIN_INTERVAL
+            int "Battery reporting min interval (s)"
+            default 3600
+
+        config APP_REPORT_BATT_MAX_INTERVAL
+            int "Battery reporting max interval (s)"
+            range 1 65534
+            default 43200
     endmenu
 
 endmenu

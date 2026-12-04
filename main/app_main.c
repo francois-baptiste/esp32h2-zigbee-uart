@@ -1,18 +1,17 @@
 /*
- * ESP32-H2 SuperMini — Zigbee temperature receiver -> UART JSON bridge
+ * ESP32-H2 SuperMini — multi-sensor Zigbee coordinator -> UART JSON bridge
  *
  * - Zigbee 3.0 role (menuconfig / sdkconfig.defaults*):
  *     * Coordinator (default): forms and manages its own standalone network
  *       with a random network key, permit-join at boot / UART / BOOT button;
  *     * Router: joins an existing network (sdkconfig.defaults.router);
  *     * End Device: CONFIG_ZB_ZED (sdkconfig.defaults.zed).
- * - Endpoint 1 exposes Temperature Measurement (0x0402):
- *     * client role : receives attribute reports from bound sensors;
- *     * server role : mirrors the last received value (readable/reportable).
- * - Optionally auto-discovers 0x0402 sensors (Match_Desc), binds them to
- *   our endpoint and configures their reporting.
- * - Every received MeasuredValue is written to UART1 as one JSON line:
- *       {"temp":20.5,"unit":"C"}\n
+ * - Every device that joins is "interviewed" (Active_EP -> Simple_Desc ->
+ *   Basic manufacturer/model -> Bind + Configure Reporting) for the clusters
+ *   0x0402 temperature, 0x0405 humidity, 0x0403 pressure, 0x0001 battery.
+ * - Devices are tracked by their permanent IEEE address (table in NVS).
+ * - Each received value goes to UART1 as one JSON line, e.g.
+ *       {"ieee":"00158d0001234567","src":"0xF5CE","ep":1,"temp":21.6,"unit":"C"}
  */
 
 #include <stdio.h>
@@ -21,6 +20,10 @@
 #include <string.h>
 
 #include "driver/gpio.h"
+#if CONFIG_APP_CONSOLE_COMMANDS
+#include "driver/usb_serial_jtag.h"
+#include "driver/usb_serial_jtag_vfs.h"
+#endif
 #include "esp_check.h"
 #include "esp_log.h"
 #include "esp_random.h"
@@ -31,18 +34,39 @@
 #include "nvs_flash.h"
 #include "sdkconfig.h"
 
+#include "dev_table.h"
 #include "uart_link.h"
 
 #if !defined(CONFIG_ZB_ENABLED)
 #error "Zigbee must be enabled (CONFIG_ZB_ENABLED), see sdkconfig.defaults"
 #endif
+#if DEV_MAX > 32
+#error "CONFIG_APP_MAX_DEVICES must be <= 32"
+#endif
 
 static const char *TAG = "h2_zb_uart";
 
 #define APP_ENDPOINT          1
-#define TEMP_CLUSTER          ESP_ZB_ZCL_CLUSTER_ID_TEMP_MEASUREMENT /* 0x0402 */
-#define TEMP_ATTR_MEASURED    ESP_ZB_ZCL_ATTR_TEMP_MEASUREMENT_VALUE_ID
-#define TEMP_INVALID          ((int16_t)0x8000)
+#define CL_BASIC              ESP_ZB_ZCL_CLUSTER_ID_BASIC              /* 0x0000 */
+#define CL_POWER              ESP_ZB_ZCL_CLUSTER_ID_POWER_CONFIG       /* 0x0001 */
+#define CL_TEMP               ESP_ZB_ZCL_CLUSTER_ID_TEMP_MEASUREMENT   /* 0x0402 */
+#define CL_PRESS              ESP_ZB_ZCL_CLUSTER_ID_PRESSURE_MEASUREMENT /* 0x0403 */
+#define CL_HUM                ESP_ZB_ZCL_CLUSTER_ID_REL_HUMIDITY_MEASUREMENT /* 0x0405 */
+
+#define ATTR_MEASURED         0x0000 /* MeasuredValue of 0x0402 / 0x0403 / 0x0405 */
+#define ATTR_BATT_VOLTAGE     0x0020 /* uint8, 100 mV */
+#define ATTR_BATT_PERCENT     0x0021 /* uint8, 0.5 % */
+#define ATTR_MANUFACTURER     0x0004 /* char string */
+#define ATTR_MODEL            0x0005 /* char string */
+
+#define S16_INVALID           ((int16_t)0x8000)
+
+#define NOW_MS()              ((uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS))
+#define IV_STEP_TIMEOUT_MS    20000   /* abort an interview step after this */
+#define IV_RETRY_MS           600000  /* retry an incomplete interview at most every 10 min */
+#define IEEE_LOOKUP_RETRY_MS  30000
+#define SAVE_DELAY_MS         2000
+#define BATT_COALESCE_MS      300
 
 #if CONFIG_ZB_ZED
 #define APP_ROLE_STR          "end_device"
@@ -70,46 +94,720 @@ static const char *TAG = "h2_zb_uart";
 #define MANUFACTURER_NAME     "\x03" "DIY"
 #define MODEL_IDENTIFIER      "\x0C" "H2-TEMP-UART"
 
-/* Pack / unpack a (short address, endpoint) pair into a callback user_ctx. */
-#define CTX_PACK(addr, ep)    ((void *)(uintptr_t)(((uint32_t)(addr) << 8) | (uint8_t)(ep)))
-#define CTX_ADDR(ctx)         ((uint16_t)(((uintptr_t)(ctx)) >> 8))
-#define CTX_EP(ctx)           ((uint8_t)(((uintptr_t)(ctx)) & 0xFF))
+static const uint16_t k_cluster_of_kind[CK_COUNT] = {
+    [CK_TEMP] = CL_TEMP, [CK_HUM] = CL_HUM, [CK_PRESS] = CL_PRESS,
+    [CK_POWER] = CL_POWER, [CK_BASIC] = CL_BASIC,
+};
 
-/* ------------------------------------------------------------------------ */
-/* Temperature handling                                                     */
-/* ------------------------------------------------------------------------ */
-
-static void handle_temperature(int16_t raw, uint16_t src_short, uint8_t src_ep)
+static int kind_of_cluster(uint16_t cluster)
 {
-    if (raw == TEMP_INVALID) {
-        ESP_LOGW(TAG, "0x%04x/%u reported an invalid temperature", src_short, src_ep);
+    for (int k = 0; k < CK_COUNT; k++) {
+        if (k_cluster_of_kind[k] == cluster) {
+            return k;
+        }
+    }
+    return -1;
+}
+
+static bool ieee_is_valid(const uint8_t ieee[8])
+{
+    static const uint8_t zero[8] = {0};
+    static const uint8_t ff[8] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+    return memcmp(ieee, zero, 8) != 0 && memcmp(ieee, ff, 8) != 0;
+}
+
+/* ------------------------------------------------------------------------ */
+/* Deferred NVS save                                                        */
+/* ------------------------------------------------------------------------ */
+
+static bool s_save_pending;
+
+static void save_cb(uint8_t param)
+{
+    (void)param;
+    s_save_pending = false;
+    dev_table_save();
+}
+
+static void schedule_save(void)
+{
+    if (!s_save_pending) {
+        s_save_pending = true;
+        esp_zb_scheduler_alarm(save_cb, 0, SAVE_DELAY_MS);
+    }
+}
+
+/* ------------------------------------------------------------------------ */
+/* JSON output (H2 -> Heltec)                                               */
+/* ------------------------------------------------------------------------ */
+
+/* {"ieee":...,"src":...,"ep":N,<payload>} */
+static void emit_measure(int idx, uint16_t src, uint8_t ep, const char *payload)
+{
+    char line[192];
+    int n = dev_format_prefix(idx >= 0 ? g_devs[idx].rec.ieee : NULL, src, ep, line, sizeof(line));
+    snprintf(line + n, sizeof(line) - n, "%s}", payload);
+    uart_link_send_line(line);
+}
+
+static void emit_event(const char *event, const uint8_t ieee[8], uint16_t src)
+{
+    char line[128], s[17];
+    dev_ieee_str(ieee, s);
+    snprintf(line, sizeof(line), "{\"event\":\"%s\",\"ieee\":\"%s\",\"src\":\"0x%04X\"}", event, s,
+             src);
+    uart_link_send_line(line);
+}
+
+static void emit_battery(int idx, uint16_t src, uint8_t ep, bool b_ok, uint8_t b_raw, bool v_ok,
+                         uint8_t v_raw)
+{
+    char p[48];
+    int n = 0;
+    if (b_ok) {
+        n += snprintf(p + n, sizeof(p) - n, "\"batt\":%u", (b_raw > 200 ? 200 : b_raw) / 2);
+    }
+    if (v_ok) {
+        n += snprintf(p + n, sizeof(p) - n, "%s\"volt\":%u", n ? "," : "", (unsigned)v_raw * 100);
+    }
+    if (n) {
+        emit_measure(idx, src, ep, p);
+    }
+}
+
+/* Battery percentage and voltage often arrive as two separate reports:
+ * coalesce them into a single {"batt":..,"volt":..} line. */
+static void batt_flush_cb(uint8_t idx)
+{
+    dev_entry_t *d = &g_devs[idx];
+    if (!d->rec.used || !d->rt.batt_pending) {
         return;
     }
-    ESP_LOGI(TAG, "Temperature from 0x%04x/%u: %d.%02d C", src_short, src_ep, raw / 100,
-             (raw < 0 ? -raw : raw) % 100);
-
-    /* Mirror into our own server attribute. */
-    esp_zb_zcl_set_attribute_val(APP_ENDPOINT, TEMP_CLUSTER, ESP_ZB_ZCL_CLUSTER_SERVER_ROLE,
-                                 TEMP_ATTR_MEASURED, &raw, false);
-
-    uart_link_send_temperature(raw, src_short, src_ep);
+    d->rt.batt_pending = false;
+    emit_battery(idx, d->rec.short_addr, d->rt.power_ep, d->rt.batt_valid, d->rt.batt_raw,
+                 d->rt.volt_valid, d->rt.volt_raw);
 }
 
-static bool attr_is_temperature(uint16_t cluster, const esp_zb_zcl_attribute_t *attr)
+/* ------------------------------------------------------------------------ */
+/* Device resolution (short address -> table entry with IEEE)               */
+/* ------------------------------------------------------------------------ */
+
+static void iv_request(int idx, bool force);
+
+static void ieee_lookup_cb(esp_zb_zdp_status_t status, esp_zb_zdo_ieee_addr_rsp_t *rsp, void *ctx)
 {
-    return cluster == TEMP_CLUSTER && attr->id == TEMP_ATTR_MEASURED &&
-           attr->data.type == ESP_ZB_ZCL_ATTR_TYPE_S16 && attr->data.value != NULL;
+    uint16_t addr = (uint16_t)(uintptr_t)ctx;
+    if (status != ESP_ZB_ZDP_STATUS_SUCCESS || !rsp || !ieee_is_valid(rsp->ieee_addr)) {
+        ESP_LOGW(TAG, "IEEE_addr_req to 0x%04x failed (ZDP 0x%02x)", addr, status);
+        return;
+    }
+    bool created, changed;
+    int idx = dev_upsert(rsp->ieee_addr, addr, NOW_MS(), &created, &changed);
+    if (changed) {
+        schedule_save();
+    }
+    char s[17];
+    dev_ieee_str(rsp->ieee_addr, s);
+    ESP_LOGI(TAG, "0x%04x is %s%s", addr, s, created ? " (new)" : "");
+    iv_request(idx, false);
 }
+
+/* Find the table entry for a short address. Unknown -> ask the stack's
+ * address map, then the device itself (IEEE_addr_req, asynchronous). */
+static int dev_resolve(uint16_t addr)
+{
+    int idx = dev_find_short(addr);
+    if (idx >= 0) {
+        return idx;
+    }
+    uint8_t ieee[8];
+    if (esp_zb_ieee_address_by_short(addr, ieee) == ESP_OK && ieee_is_valid(ieee)) {
+        bool changed;
+        idx = dev_upsert(ieee, addr, NOW_MS(), NULL, &changed);
+        if (changed) {
+            schedule_save();
+        }
+        return idx;
+    }
+
+    static uint16_t last_addr = 0xFFFF;
+    static uint32_t last_ms;
+    uint32_t now = NOW_MS();
+    if (addr != last_addr || now - last_ms > IEEE_LOOKUP_RETRY_MS) {
+        last_addr = addr;
+        last_ms = now;
+        esp_zb_zdo_ieee_addr_req_param_t req = {
+            .dst_nwk_addr = addr,
+            .addr_of_interest = addr,
+            .request_type = 0,
+            .start_index = 0,
+        };
+        esp_zb_zdo_ieee_addr_req(&req, ieee_lookup_cb, (void *)(uintptr_t)addr);
+    }
+    return -1;
+}
+
+/* Record known devices from the neighbor table (children / routers), so that
+ * {"cmd":"devices"} lists them right after a reboot or a firmware update. */
+static void import_neighbors(void)
+{
+    esp_zb_nwk_info_iterator_t it = ESP_ZB_NWK_INFO_ITERATOR_INIT;
+    esp_zb_nwk_neighbor_info_t nb;
+    bool any = false;
+    while (esp_zb_nwk_get_next_neighbor(&it, &nb) == ESP_OK) {
+        if (!ieee_is_valid(nb.ieee_addr) || nb.relationship == ESP_ZB_NWK_RELATIONSHIP_PREVIOUS_CHILD) {
+            continue;
+        }
+        bool created, changed;
+        dev_upsert(nb.ieee_addr, nb.short_addr, NOW_MS(), &created, &changed);
+        any |= changed;
+        if (created) {
+            char s[17];
+            dev_ieee_str(nb.ieee_addr, s);
+            ESP_LOGI(TAG, "Imported neighbor %s (0x%04x)", s, nb.short_addr);
+        }
+    }
+    if (any) {
+        schedule_save();
+    }
+}
+
+/* ------------------------------------------------------------------------ */
+/* Received attributes (reports and read responses)                         */
+/* ------------------------------------------------------------------------ */
+
+static void handle_attr(uint16_t src, uint8_t ep, uint16_t cluster, const esp_zb_zcl_attribute_t *a)
+{
+    if (!a->data.value) {
+        return;
+    }
+    int idx = dev_resolve(src);
+    dev_entry_t *d = idx >= 0 ? &g_devs[idx] : NULL;
+    if (d) {
+        d->rt.seen = true;
+        d->rt.last_seen_ms = NOW_MS();
+        int k = kind_of_cluster(cluster);
+        if (k >= 0 && !d->rec.ep[k]) {
+            d->rec.ep[k] = ep; /* learn the endpoint from unsolicited traffic */
+            schedule_save();
+        }
+    }
+
+    const void *v = a->data.value;
+    uint8_t type = a->data.type;
+    char p[48];
+
+    if (cluster == CL_TEMP && a->id == ATTR_MEASURED && type == ESP_ZB_ZCL_ATTR_TYPE_S16) {
+        int16_t raw = *(const int16_t *)v;
+        if (raw == S16_INVALID) {
+            return;
+        }
+        if (d) {
+            d->rt.temp = raw;
+            d->rt.temp_valid = true;
+        }
+        /* Mirror into our own 0x0402 server attribute. */
+        esp_zb_zcl_set_attribute_val(APP_ENDPOINT, CL_TEMP, ESP_ZB_ZCL_CLUSTER_SERVER_ROLE,
+                                     ATTR_MEASURED, &raw, false);
+        char num[16];
+        fmt_centi(raw, num, sizeof(num));
+        snprintf(p, sizeof(p), "\"temp\":%s,\"unit\":\"C\"", num);
+        emit_measure(idx, src, ep, p);
+    } else if (cluster == CL_HUM && a->id == ATTR_MEASURED && type == ESP_ZB_ZCL_ATTR_TYPE_U16) {
+        uint16_t raw = *(const uint16_t *)v;
+        if (raw > 10000) { /* 0xFFFF = invalid */
+            return;
+        }
+        if (d) {
+            d->rt.hum = raw;
+            d->rt.hum_valid = true;
+        }
+        char num[16];
+        fmt_centi(raw, num, sizeof(num));
+        snprintf(p, sizeof(p), "\"hum\":%s", num);
+        emit_measure(idx, src, ep, p);
+    } else if (cluster == CL_PRESS && a->id == ATTR_MEASURED && type == ESP_ZB_ZCL_ATTR_TYPE_S16) {
+        int16_t raw = *(const int16_t *)v; /* 0.1 kPa = 1 hPa */
+        if (raw == S16_INVALID) {
+            return;
+        }
+        if (d) {
+            d->rt.press = raw;
+            d->rt.press_valid = true;
+        }
+        snprintf(p, sizeof(p), "\"press\":%d", raw);
+        emit_measure(idx, src, ep, p);
+    } else if (cluster == CL_POWER && type == ESP_ZB_ZCL_ATTR_TYPE_U8 &&
+               (a->id == ATTR_BATT_PERCENT || a->id == ATTR_BATT_VOLTAGE)) {
+        uint8_t raw = *(const uint8_t *)v;
+        bool is_pct = a->id == ATTR_BATT_PERCENT;
+        if (raw == 0xFF || (!is_pct && raw == 0)) {
+            return;
+        }
+        if (!d) { /* unknown IEEE: no coalescing slot, emit as is */
+            emit_battery(-1, src, ep, is_pct, raw, !is_pct, raw);
+            return;
+        }
+        if (is_pct) {
+            d->rt.batt_raw = raw;
+            d->rt.batt_valid = true;
+        } else {
+            d->rt.volt_raw = raw;
+            d->rt.volt_valid = true;
+        }
+        d->rt.power_ep = ep;
+        if (!d->rt.batt_pending) {
+            d->rt.batt_pending = true;
+            esp_zb_scheduler_alarm(batt_flush_cb, (uint8_t)idx, BATT_COALESCE_MS);
+        }
+    } else if (cluster == CL_BASIC && d && type == ESP_ZB_ZCL_ATTR_TYPE_CHAR_STRING &&
+               (a->id == ATTR_MANUFACTURER || a->id == ATTR_MODEL)) {
+        bool is_model = a->id == ATTR_MODEL;
+        if (dev_set_zcl_str(is_model ? d->rec.model : d->rec.manuf, v)) {
+            schedule_save();
+        }
+        if (is_model && d->rec.model[0]) {
+            d->rec.flags |= DEV_F_BASIC;
+        }
+        ESP_LOGI(TAG, "0x%04x: %s = \"%s\"", src, is_model ? "model" : "manufacturer",
+                 is_model ? d->rec.model : d->rec.manuf);
+        return;
+    } else {
+        return;
+    }
+
+    /* A device we hear from but never fully set up: (re)try the interview,
+     * now that it is awake. Rate-limited inside iv_request(). */
+    if (idx >= 0) {
+        iv_request(idx, false);
+    }
+}
+
+/* ------------------------------------------------------------------------ */
+/* Interview: Active_EP -> Simple_Desc -> Basic -> Bind + Configure Reporting */
+/* ------------------------------------------------------------------------ */
+
+#if CONFIG_APP_AUTO_BIND
+
+typedef struct {
+    uint8_t kind;
+    uint16_t attr;
+    uint8_t type;
+    uint16_t min, max;
+    uint16_t change;
+} rep_spec_t;
+
+static const rep_spec_t k_rep[] = {
+    {CK_TEMP, ATTR_MEASURED, ESP_ZB_ZCL_ATTR_TYPE_S16, CONFIG_APP_REPORT_MIN_INTERVAL,
+     CONFIG_APP_REPORT_MAX_INTERVAL, CONFIG_APP_REPORT_CHANGE},
+    {CK_HUM, ATTR_MEASURED, ESP_ZB_ZCL_ATTR_TYPE_U16, CONFIG_APP_REPORT_MIN_INTERVAL,
+     CONFIG_APP_REPORT_MAX_INTERVAL, CONFIG_APP_REPORT_HUM_CHANGE},
+    {CK_PRESS, ATTR_MEASURED, ESP_ZB_ZCL_ATTR_TYPE_S16, CONFIG_APP_REPORT_MIN_INTERVAL,
+     CONFIG_APP_REPORT_MAX_INTERVAL, CONFIG_APP_REPORT_PRESS_CHANGE},
+    {CK_POWER, ATTR_BATT_PERCENT, ESP_ZB_ZCL_ATTR_TYPE_U8, CONFIG_APP_REPORT_BATT_MIN_INTERVAL,
+     CONFIG_APP_REPORT_BATT_MAX_INTERVAL, 2 /* 1 % */},
+    {CK_POWER, ATTR_BATT_VOLTAGE, ESP_ZB_ZCL_ATTR_TYPE_U8, CONFIG_APP_REPORT_BATT_MIN_INTERVAL,
+     CONFIG_APP_REPORT_BATT_MAX_INTERVAL, 1 /* 100 mV */},
+};
+#define REP_COUNT (sizeof(k_rep) / sizeof(k_rep[0]))
+
+static void zcl_read(uint16_t addr, uint8_t ep, uint16_t cluster, uint16_t *attrs, uint8_t n)
+{
+    esp_zb_zcl_read_attr_cmd_t rd = {
+        .zcl_basic_cmd = {
+            .dst_addr_u.addr_short = addr,
+            .dst_endpoint = ep,
+            .src_endpoint = APP_ENDPOINT,
+        },
+        .address_mode = ESP_ZB_APS_ADDR_MODE_16_ENDP_PRESENT,
+        .clusterID = cluster,
+        .direction = ESP_ZB_ZCL_CMD_DIRECTION_TO_SRV,
+        .attr_number = n,
+        .attr_field = attrs,
+    };
+    esp_zb_zcl_read_attr_cmd_req(&rd);
+}
+
+static void read_basic(uint16_t addr, uint8_t ep)
+{
+    static uint16_t attrs[] = {ATTR_MANUFACTURER, ATTR_MODEL};
+    zcl_read(addr, ep, CL_BASIC, attrs, 2);
+}
+
+/* Configure reporting of every attribute of this kind, then read them once. */
+static void configure_reporting_and_read(uint16_t addr, uint8_t ep, int kind)
+{
+    static union {
+        uint16_t u16;
+        uint8_t u8;
+    } change[REP_COUNT];
+    esp_zb_zcl_config_report_record_t rec[2];
+    uint16_t attrs[2];
+    uint8_t n = 0;
+
+    for (size_t i = 0; i < REP_COUNT && n < 2; i++) {
+        const rep_spec_t *s = &k_rep[i];
+        if (s->kind != kind) {
+            continue;
+        }
+        void *chg;
+        if (s->type == ESP_ZB_ZCL_ATTR_TYPE_U8) {
+            change[i].u8 = (uint8_t)s->change;
+            chg = &change[i].u8;
+        } else {
+            change[i].u16 = s->change; /* same bits for S16 */
+            chg = &change[i].u16;
+        }
+        rec[n] = (esp_zb_zcl_config_report_record_t){
+            .direction = ESP_ZB_ZCL_REPORT_DIRECTION_SEND,
+            .attributeID = s->attr,
+            .attrType = s->type,
+            .min_interval = s->min,
+            .max_interval = s->max,
+            .reportable_change = chg,
+        };
+        attrs[n++] = s->attr;
+    }
+    if (!n) {
+        return;
+    }
+    esp_zb_zcl_config_report_cmd_t rep = {
+        .zcl_basic_cmd = {
+            .dst_addr_u.addr_short = addr,
+            .dst_endpoint = ep,
+            .src_endpoint = APP_ENDPOINT,
+        },
+        .address_mode = ESP_ZB_APS_ADDR_MODE_16_ENDP_PRESENT,
+        .clusterID = k_cluster_of_kind[kind],
+        .direction = ESP_ZB_ZCL_CMD_DIRECTION_TO_SRV,
+        .record_number = n,
+        .record_field = rec,
+    };
+    esp_zb_zcl_config_report_cmd_req(&rep);
+    zcl_read(addr, ep, k_cluster_of_kind[kind], attrs, n);
+}
+
+static struct {
+    int8_t dev;               /* -1 = idle */
+    uint8_t gen;              /* invalidates late callbacks of an aborted interview */
+    uint8_t eps[8];
+    uint8_t n_eps, ep_i;
+    uint8_t found[CK_COUNT];
+    uint8_t bind_k;
+    bool all_ok;
+    uint32_t deadline_ms;
+} s_iv = {.dev = -1};
+
+static uint32_t s_iv_pending; /* bit i = device i waits for an interview */
+
+#define IV_CTX()              ((void *)(uintptr_t)s_iv.gen)
+#define IV_STALE(ctx)         (s_iv.dev < 0 || (uint8_t)(uintptr_t)(ctx) != s_iv.gen)
+
+static void iv_kick_cb(uint8_t param);
+static void iv_next_simple_desc(void);
+static void iv_next_bind(void);
+
+static uint16_t iv_addr(void)
+{
+    return g_devs[s_iv.dev].rec.short_addr;
+}
+
+static void iv_touch(void)
+{
+    s_iv.deadline_ms = NOW_MS() + IV_STEP_TIMEOUT_MS;
+}
+
+static void iv_finish(bool ok)
+{
+    if (s_iv.dev < 0) {
+        return;
+    }
+    dev_entry_t *d = &g_devs[s_iv.dev];
+    if (d->rec.used) {
+        char s[17];
+        dev_ieee_str(d->rec.ieee, s);
+        if (ok) {
+            d->rec.flags |= DEV_F_BOUND;
+            ESP_LOGI(TAG, "Interview of %s (0x%04x) complete", s, d->rec.short_addr);
+            char line[160];
+            snprintf(line, sizeof(line),
+                     "{\"event\":\"device_ready\",\"ieee\":\"%s\",\"src\":\"0x%04X\",\"model\":\"%s\"}",
+                     s, d->rec.short_addr, d->rec.model);
+            uart_link_send_line(line);
+        } else {
+            ESP_LOGW(TAG, "Interview of %s (0x%04x) incomplete, will retry when it is heard again",
+                     s, d->rec.short_addr);
+        }
+        schedule_save();
+    }
+    s_iv.dev = -1;
+    s_iv.gen++;
+    esp_zb_scheduler_alarm(iv_kick_cb, 0, 200);
+}
+
+static void iv_watchdog_cb(uint8_t gen)
+{
+    if (s_iv.dev < 0 || gen != s_iv.gen) {
+        return;
+    }
+    if ((int32_t)(NOW_MS() - s_iv.deadline_ms) > 0) {
+        ESP_LOGW(TAG, "Interview step timed out (device asleep?)");
+        iv_finish(false);
+    } else {
+        esp_zb_scheduler_alarm(iv_watchdog_cb, gen, 2000);
+    }
+}
+
+static void bind_cb(esp_zb_zdp_status_t status, void *ctx)
+{
+    if (IV_STALE(ctx)) {
+        return;
+    }
+    int k = s_iv.bind_k;
+    uint8_t ep = g_devs[s_iv.dev].rec.ep[k];
+    if (status == ESP_ZB_ZDP_STATUS_SUCCESS) {
+        ESP_LOGI(TAG, "Bound 0x%04x/%u cluster 0x%04x -> endpoint %u", iv_addr(), ep,
+                 k_cluster_of_kind[k], APP_ENDPOINT);
+        configure_reporting_and_read(iv_addr(), ep, k);
+    } else {
+        ESP_LOGW(TAG, "Bind 0x%04x/%u cluster 0x%04x failed (ZDP 0x%02x)", iv_addr(), ep,
+                 k_cluster_of_kind[k], status);
+        s_iv.all_ok = false;
+    }
+    s_iv.bind_k++;
+    iv_next_bind();
+}
+
+static void iv_next_bind(void)
+{
+    dev_entry_t *d = &g_devs[s_iv.dev];
+    while (s_iv.bind_k <= CK_POWER && !d->rec.ep[s_iv.bind_k]) {
+        s_iv.bind_k++;
+    }
+    if (s_iv.bind_k > CK_POWER) {
+        iv_finish(s_iv.all_ok);
+        return;
+    }
+    iv_touch();
+    esp_zb_zdo_bind_req_param_t req = {0};
+    memcpy(req.src_address, d->rec.ieee, sizeof(esp_zb_ieee_addr_t));
+    req.src_endp = d->rec.ep[s_iv.bind_k];
+    req.cluster_id = k_cluster_of_kind[s_iv.bind_k];
+    req.dst_addr_mode = ESP_ZB_ZDO_BIND_DST_ADDR_MODE_64_BIT_EXTENDED;
+    esp_zb_get_long_address(req.dst_address_u.addr_long);
+    req.dst_endp = APP_ENDPOINT;
+    req.req_dst_addr = d->rec.short_addr; /* the binding table lives on the sensor */
+    esp_zb_zdo_device_bind_req(&req, bind_cb, IV_CTX());
+}
+
+static void iv_after_describe(void)
+{
+    dev_entry_t *d = &g_devs[s_iv.dev];
+    if (!(d->rec.flags & DEV_F_BASIC)) {
+        uint8_t ep = d->rec.ep[CK_BASIC] ? d->rec.ep[CK_BASIC] : s_iv.eps[0];
+        if (ep) {
+            read_basic(d->rec.short_addr, ep);
+        }
+    }
+    s_iv.bind_k = CK_TEMP;
+    s_iv.all_ok = true;
+    iv_next_bind();
+}
+
+static void simple_desc_cb(esp_zb_zdp_status_t status, esp_zb_af_simple_desc_1_1_t *desc, void *ctx)
+{
+    if (IV_STALE(ctx)) {
+        return;
+    }
+    if (status != ESP_ZB_ZDP_STATUS_SUCCESS || !desc) {
+        ESP_LOGW(TAG, "Simple_Desc 0x%04x/%u failed (ZDP 0x%02x)", iv_addr(),
+                 s_iv.eps[s_iv.ep_i], status);
+        iv_finish(false);
+        return;
+    }
+    /* Input (server) clusters come first in app_cluster_list. */
+    for (int i = 0; i < desc->app_input_cluster_count; i++) {
+        int k = kind_of_cluster(desc->app_cluster_list[i]);
+        if (k >= 0 && !s_iv.found[k]) {
+            s_iv.found[k] = desc->endpoint;
+        }
+    }
+    s_iv.ep_i++;
+    iv_next_simple_desc();
+}
+
+static void iv_next_simple_desc(void)
+{
+    if (s_iv.ep_i < s_iv.n_eps) {
+        iv_touch();
+        esp_zb_zdo_simple_desc_req_param_t req = {
+            .addr_of_interest = iv_addr(),
+            .endpoint = s_iv.eps[s_iv.ep_i],
+        };
+        esp_zb_zdo_simple_desc_req(&req, simple_desc_cb, IV_CTX());
+        return;
+    }
+    dev_entry_t *d = &g_devs[s_iv.dev];
+    memcpy(d->rec.ep, s_iv.found, sizeof(d->rec.ep));
+    d->rec.flags |= DEV_F_DESCRIBED;
+    ESP_LOGI(TAG, "0x%04x endpoints: temp=%u hum=%u press=%u power=%u basic=%u", iv_addr(),
+             d->rec.ep[CK_TEMP], d->rec.ep[CK_HUM], d->rec.ep[CK_PRESS], d->rec.ep[CK_POWER],
+             d->rec.ep[CK_BASIC]);
+    schedule_save();
+    iv_after_describe();
+}
+
+static void active_ep_cb(esp_zb_zdp_status_t status, uint8_t count, uint8_t *list, void *ctx)
+{
+    if (IV_STALE(ctx)) {
+        return;
+    }
+    if (status != ESP_ZB_ZDP_STATUS_SUCCESS || !count || !list) {
+        ESP_LOGW(TAG, "Active_EP 0x%04x failed (ZDP 0x%02x)", iv_addr(), status);
+        iv_finish(false);
+        return;
+    }
+    s_iv.n_eps = 0;
+    for (uint8_t i = 0; i < count && s_iv.n_eps < sizeof(s_iv.eps); i++) {
+        if (list[i] != 0 && list[i] != 242) { /* skip ZDO and Green Power endpoints */
+            s_iv.eps[s_iv.n_eps++] = list[i];
+        }
+    }
+    s_iv.ep_i = 0;
+    memset(s_iv.found, 0, sizeof(s_iv.found));
+    iv_next_simple_desc();
+}
+
+static void iv_start(int idx)
+{
+    dev_entry_t *d = &g_devs[idx];
+    s_iv.dev = (int8_t)idx;
+    s_iv.gen++;
+    iv_touch();
+    esp_zb_scheduler_alarm(iv_watchdog_cb, s_iv.gen, 2000);
+
+    char s[17];
+    dev_ieee_str(d->rec.ieee, s);
+    ESP_LOGI(TAG, "Interviewing %s (0x%04x)", s, d->rec.short_addr);
+
+    if (d->rec.flags & DEV_F_DESCRIBED) {
+        s_iv.n_eps = 0;
+        for (int k = 0; k < CK_COUNT; k++) {
+            if (d->rec.ep[k] && !s_iv.n_eps) {
+                s_iv.eps[s_iv.n_eps++] = d->rec.ep[k];
+            }
+        }
+        iv_after_describe();
+        return;
+    }
+    esp_zb_zdo_active_ep_req_param_t req = {.addr_of_interest = d->rec.short_addr};
+    esp_zb_zdo_active_ep_req(&req, active_ep_cb, IV_CTX());
+}
+
+static void iv_kick_cb(uint8_t param)
+{
+    (void)param;
+    if (s_iv.dev >= 0) {
+        return;
+    }
+    for (int i = 0; i < DEV_MAX; i++) {
+        if (s_iv_pending & (1UL << i)) {
+            s_iv_pending &= ~(1UL << i);
+            if (g_devs[i].rec.used && g_devs[i].rec.short_addr != 0xFFFF) {
+                iv_start(i);
+                return;
+            }
+        }
+    }
+}
+
+/* Queue an interview. force: device just (re)joined, redo everything now. */
+static void iv_request(int idx, bool force)
+{
+    dev_entry_t *d = &g_devs[idx];
+    uint32_t now = NOW_MS();
+    if (!force) {
+        if ((d->rec.flags & DEV_F_BOUND) || (s_iv_pending & (1UL << idx)) || s_iv.dev == idx) {
+            return;
+        }
+        if (d->rt.tried && now - d->rt.last_try_ms < IV_RETRY_MS) {
+            return;
+        }
+    } else if (s_iv.dev == idx) {
+        iv_finish(false); /* restart from scratch below */
+    }
+    d->rt.tried = true;
+    d->rt.last_try_ms = now;
+    s_iv_pending |= 1UL << idx;
+    iv_kick_cb(0);
+}
+
+static void iv_forget(int idx)
+{
+    s_iv_pending &= ~(1UL << idx);
+    if (s_iv.dev == idx) {
+        s_iv.dev = -1;
+        s_iv.gen++;
+        esp_zb_scheduler_alarm(iv_kick_cb, 0, 200);
+    }
+}
+
+/* Boot-time discovery of always-on devices (routers / mains sensors). */
+static void match_cb(esp_zb_zdp_status_t status, uint16_t addr, uint8_t ep, void *ctx)
+{
+    (void)ctx;
+    if (status != ESP_ZB_ZDP_STATUS_SUCCESS || addr == esp_zb_get_short_address()) {
+        return;
+    }
+    ESP_LOGI(TAG, "Match_Desc: sensor cluster on 0x%04x/%u", addr, ep);
+    int idx = dev_resolve(addr); /* unknown IEEE -> ieee_lookup_cb() queues it */
+    if (idx >= 0) {
+        iv_request(idx, false);
+    }
+}
+
+static void find_all_sensors_cb(uint8_t param)
+{
+    (void)param;
+    static uint16_t clusters[] = {CL_TEMP, CL_HUM, CL_PRESS};
+    esp_zb_zdo_match_desc_req_param_t req = {
+        .dst_nwk_addr = 0xFFFD, /* rx-on-when-idle devices */
+        .addr_of_interest = 0xFFFD,
+        .profile_id = ESP_ZB_AF_HA_PROFILE_ID,
+        .num_in_clusters = sizeof(clusters) / sizeof(clusters[0]),
+        .num_out_clusters = 0,
+        .cluster_list = clusters,
+    };
+    esp_zb_zdo_match_cluster(&req, match_cb, NULL);
+}
+
+#else /* !CONFIG_APP_AUTO_BIND */
+
+static void iv_request(int idx, bool force)
+{
+    (void)idx;
+    (void)force;
+}
+
+static void iv_forget(int idx)
+{
+    (void)idx;
+}
+
+#endif /* CONFIG_APP_AUTO_BIND */
+
+/* ------------------------------------------------------------------------ */
+/* ZCL action callbacks                                                     */
+/* ------------------------------------------------------------------------ */
 
 static esp_err_t zb_action_handler(esp_zb_core_action_callback_id_t callback_id, const void *message)
 {
     switch (callback_id) {
     case ESP_ZB_CORE_REPORT_ATTR_CB_ID: {
         const esp_zb_zcl_report_attr_message_t *msg = message;
-        if (msg && msg->status == ESP_ZB_ZCL_STATUS_SUCCESS &&
-            attr_is_temperature(msg->cluster, &msg->attribute)) {
-            handle_temperature(*(const int16_t *)msg->attribute.data.value,
-                               msg->src_address.u.short_addr, msg->src_endpoint);
+        if (msg && msg->status == ESP_ZB_ZCL_STATUS_SUCCESS) {
+            handle_attr(msg->src_address.u.short_addr, msg->src_endpoint, msg->cluster,
+                        &msg->attribute);
         }
         break;
     }
@@ -119,18 +817,26 @@ static esp_err_t zb_action_handler(esp_zb_core_action_callback_id_t callback_id,
             break;
         }
         for (esp_zb_zcl_read_attr_resp_variable_t *v = msg->variables; v; v = v->next) {
-            if (v->status == ESP_ZB_ZCL_STATUS_SUCCESS &&
-                attr_is_temperature(msg->info.cluster, &v->attribute)) {
-                handle_temperature(*(const int16_t *)v->attribute.data.value,
-                                   msg->info.src_address.u.short_addr, msg->info.src_endpoint);
+            if (v->status == ESP_ZB_ZCL_STATUS_SUCCESS) {
+                handle_attr(msg->info.src_address.u.short_addr, msg->info.src_endpoint,
+                            msg->info.cluster, &v->attribute);
             }
         }
         break;
     }
     case ESP_ZB_CORE_CMD_REPORT_CONFIG_RESP_CB_ID: {
         const esp_zb_zcl_cmd_config_report_resp_message_t *msg = message;
-        ESP_LOGI(TAG, "Configure-reporting response from 0x%04x: status 0x%02x",
-                 msg->info.src_address.u.short_addr, msg->info.status);
+        if (!msg) {
+            break;
+        }
+        uint8_t st = msg->info.status;
+        for (esp_zb_zcl_config_report_resp_variable_t *v = msg->variables; v; v = v->next) {
+            if (v->status != ESP_ZB_ZCL_STATUS_SUCCESS) {
+                st = v->status;
+            }
+        }
+        ESP_LOGI(TAG, "Configure-reporting 0x%04x cluster 0x%04x: status 0x%02x",
+                 msg->info.src_address.u.short_addr, msg->info.cluster, st);
         break;
     }
     default:
@@ -139,125 +845,6 @@ static esp_err_t zb_action_handler(esp_zb_core_action_callback_id_t callback_id,
     }
     return ESP_OK;
 }
-
-/* ------------------------------------------------------------------------ */
-/* Sensor discovery + binding (Match_Desc -> IEEE_addr -> Bind -> Reporting) */
-/* ------------------------------------------------------------------------ */
-
-#if CONFIG_APP_AUTO_BIND
-
-static void configure_reporting_and_read(uint16_t addr, uint8_t ep)
-{
-    static int16_t change = CONFIG_APP_REPORT_CHANGE;
-
-    esp_zb_zcl_config_report_record_t rec = {
-        .direction = ESP_ZB_ZCL_REPORT_DIRECTION_SEND,
-        .attributeID = TEMP_ATTR_MEASURED,
-        .attrType = ESP_ZB_ZCL_ATTR_TYPE_S16,
-        .min_interval = CONFIG_APP_REPORT_MIN_INTERVAL,
-        .max_interval = CONFIG_APP_REPORT_MAX_INTERVAL,
-        .reportable_change = &change,
-    };
-    esp_zb_zcl_config_report_cmd_t rep = {
-        .zcl_basic_cmd = {
-            .dst_addr_u.addr_short = addr,
-            .dst_endpoint = ep,
-            .src_endpoint = APP_ENDPOINT,
-        },
-        .address_mode = ESP_ZB_APS_ADDR_MODE_16_ENDP_PRESENT,
-        .clusterID = TEMP_CLUSTER,
-        .direction = ESP_ZB_ZCL_CMD_DIRECTION_TO_SRV,
-        .record_number = 1,
-        .record_field = &rec,
-    };
-    esp_zb_zcl_config_report_cmd_req(&rep);
-
-    uint16_t attr = TEMP_ATTR_MEASURED;
-    esp_zb_zcl_read_attr_cmd_t rd = {
-        .zcl_basic_cmd = {
-            .dst_addr_u.addr_short = addr,
-            .dst_endpoint = ep,
-            .src_endpoint = APP_ENDPOINT,
-        },
-        .address_mode = ESP_ZB_APS_ADDR_MODE_16_ENDP_PRESENT,
-        .clusterID = TEMP_CLUSTER,
-        .direction = ESP_ZB_ZCL_CMD_DIRECTION_TO_SRV,
-        .attr_number = 1,
-        .attr_field = &attr,
-    };
-    esp_zb_zcl_read_attr_cmd_req(&rd);
-}
-
-static void bind_cb(esp_zb_zdp_status_t status, void *ctx)
-{
-    uint16_t addr = CTX_ADDR(ctx);
-    uint8_t ep = CTX_EP(ctx);
-    if (status != ESP_ZB_ZDP_STATUS_SUCCESS) {
-        ESP_LOGW(TAG, "Bind 0x%04x/%u -> us failed (ZDP 0x%02x)", addr, ep, status);
-        return;
-    }
-    ESP_LOGI(TAG, "Bound sensor 0x%04x/%u (0x0402) to endpoint %u", addr, ep, APP_ENDPOINT);
-    configure_reporting_and_read(addr, ep);
-}
-
-static void ieee_cb(esp_zb_zdp_status_t status, esp_zb_zdo_ieee_addr_rsp_t *rsp, void *ctx)
-{
-    uint16_t addr = CTX_ADDR(ctx);
-    uint8_t ep = CTX_EP(ctx);
-    if (status != ESP_ZB_ZDP_STATUS_SUCCESS || !rsp) {
-        ESP_LOGW(TAG, "IEEE_addr_req to 0x%04x failed (ZDP 0x%02x)", addr, status);
-        return;
-    }
-
-    esp_zb_zdo_bind_req_param_t req = {0};
-    memcpy(req.src_address, rsp->ieee_addr, sizeof(esp_zb_ieee_addr_t));
-    req.src_endp = ep;
-    req.cluster_id = TEMP_CLUSTER;
-    req.dst_addr_mode = ESP_ZB_ZDO_BIND_DST_ADDR_MODE_64_BIT_EXTENDED;
-    esp_zb_get_long_address(req.dst_address_u.addr_long);
-    req.dst_endp = APP_ENDPOINT;
-    req.req_dst_addr = addr; /* the bind table lives on the sensor */
-    esp_zb_zdo_device_bind_req(&req, bind_cb, ctx);
-}
-
-static void match_cb(esp_zb_zdp_status_t status, uint16_t addr, uint8_t ep, void *ctx)
-{
-    (void)ctx;
-    if (status != ESP_ZB_ZDP_STATUS_SUCCESS || addr == esp_zb_get_short_address()) {
-        return;
-    }
-    ESP_LOGI(TAG, "Found 0x0402 server at 0x%04x/%u, binding...", addr, ep);
-    esp_zb_zdo_ieee_addr_req_param_t req = {
-        .dst_nwk_addr = addr,
-        .addr_of_interest = addr,
-        .request_type = 0,
-        .start_index = 0,
-    };
-    esp_zb_zdo_ieee_addr_req(&req, ieee_cb, CTX_PACK(addr, ep));
-}
-
-static void find_temperature_sensors(uint16_t target)
-{
-    static uint16_t clusters[] = {TEMP_CLUSTER};
-    esp_zb_zdo_match_desc_req_param_t req = {
-        .dst_nwk_addr = target,
-        .addr_of_interest = target,
-        .profile_id = ESP_ZB_AF_HA_PROFILE_ID,
-        .num_in_clusters = 1, /* server side of 0x0402 */
-        .num_out_clusters = 0,
-        .cluster_list = clusters,
-    };
-    ESP_LOGI(TAG, "Match_Desc for 0x0402 -> 0x%04x", target);
-    esp_zb_zdo_match_cluster(&req, match_cb, NULL);
-}
-
-static void find_all_sensors_cb(uint8_t param)
-{
-    (void)param;
-    find_temperature_sensors(0xFFFD); /* broadcast to rx-on-when-idle devices */
-}
-
-#endif /* CONFIG_APP_AUTO_BIND */
 
 /* ------------------------------------------------------------------------ */
 /* Commissioning / signals                                                  */
@@ -315,12 +902,43 @@ static void on_network_ready(void)
     s_network_up = true;
     ESP_LOGI(TAG, "Network up (%s): PAN 0x%04x, channel %d, short 0x%04x", APP_ROLE_STR,
              esp_zb_get_pan_id(), esp_zb_get_current_channel(), esp_zb_get_short_address());
+    import_neighbors();
 #if CONFIG_APP_PERMIT_JOIN_ON_BOOT
     esp_zb_scheduler_alarm(permit_join_cb, CONFIG_APP_PERMIT_JOIN_SECONDS, 100);
 #endif
 #if CONFIG_APP_AUTO_BIND
     esp_zb_scheduler_alarm(find_all_sensors_cb, 0, 5000);
 #endif
+}
+
+static void on_device_announce(uint16_t addr, const uint8_t ieee[8])
+{
+    if (!ieee_is_valid(ieee) || addr == esp_zb_get_short_address()) {
+        return;
+    }
+    bool created, changed;
+    int idx = dev_upsert(ieee, addr, NOW_MS(), &created, &changed);
+    dev_entry_t *d = &g_devs[idx];
+    d->rt.seen = true;
+    d->rt.last_seen_ms = NOW_MS();
+    /* (Re)joined: its bindings may be gone (reset / re-pair), redo the setup. */
+    d->rec.flags &= ~(DEV_F_DESCRIBED | DEV_F_BOUND);
+    schedule_save();
+
+    char s[17];
+    dev_ieee_str(ieee, s);
+    ESP_LOGI(TAG, "Device announce %s (0x%04x)%s", s, addr, created ? " - new device" : "");
+    emit_event("device_joined", ieee, addr);
+
+#if CONFIG_APP_AUTO_BIND
+    /* Battery sensors stay awake only briefly after joining: ask for
+     * manufacturer/model right away (most expose Basic on endpoint 1),
+     * in parallel with the interview. */
+    if (!(d->rec.flags & DEV_F_BASIC)) {
+        read_basic(addr, d->rec.ep[CK_BASIC] ? d->rec.ep[CK_BASIC] : 1);
+    }
+#endif
+    iv_request(idx, true);
 }
 
 void esp_zb_app_signal_handler(esp_zb_app_signal_t *signal_struct)
@@ -396,10 +1014,7 @@ void esp_zb_app_signal_handler(esp_zb_app_signal_t *signal_struct)
 
     case ESP_ZB_ZDO_SIGNAL_DEVICE_ANNCE: {
         esp_zb_zdo_signal_device_annce_params_t *p = esp_zb_app_signal_get_params(p_sg_p);
-        ESP_LOGI(TAG, "Device announce 0x%04x", p->device_short_addr);
-#if CONFIG_APP_AUTO_BIND
-        find_temperature_sensors(p->device_short_addr);
-#endif
+        on_device_announce(p->device_short_addr, p->ieee_addr);
         break;
     }
 
@@ -413,6 +1028,15 @@ void esp_zb_app_signal_handler(esp_zb_app_signal_t *signal_struct)
     case ESP_ZB_ZDO_SIGNAL_LEAVE_INDICATION: {
         esp_zb_zdo_signal_leave_indication_params_t *p = esp_zb_app_signal_get_params(p_sg_p);
         ESP_LOGI(TAG, "Device 0x%04x left the network (rejoin=%u)", p->short_addr, p->rejoin);
+        if (!p->rejoin) {
+            int idx = dev_find_ieee(p->device_addr);
+            if (idx >= 0) {
+                emit_event("device_left", p->device_addr, p->short_addr);
+                iv_forget(idx);
+                dev_remove(idx);
+                schedule_save();
+            }
+        }
         break;
     }
 
@@ -439,8 +1063,9 @@ void esp_zb_app_signal_handler(esp_zb_app_signal_t *signal_struct)
 
 static void do_factory_reset(void)
 {
-    ESP_LOGW(TAG, "Factory reset: leaving network and erasing Zigbee storage");
+    ESP_LOGW(TAG, "Factory reset: leaving network, erasing Zigbee storage and device table");
     esp_zb_lock_acquire(portMAX_DELAY);
+    dev_table_clear();
     esp_zb_factory_reset(); /* erases zb_storage and reboots */
     esp_zb_lock_release();
 }
@@ -494,14 +1119,45 @@ static bool json_cmd_is(const char *line, const char *cmd)
     return v && v[0] == '"' && strncmp(v + 1, cmd, n) == 0 && v[n + 1] == '"';
 }
 
+/* One {"device":{...}} line per known device, then {"status":"devices_end"}.
+ * Lines are formatted under the Zigbee lock and sent after releasing it, so
+ * a slow UART never stalls the stack. */
+static void cmd_devices(void)
+{
+    static char lines[DEV_MAX][256];
+    int n = 0;
+
+    esp_zb_lock_acquire(portMAX_DELAY);
+    uint32_t now = NOW_MS();
+    for (int i = 0; i < DEV_MAX; i++) {
+        if (g_devs[i].rec.used) {
+            dev_format_line(i, now, lines[n++], sizeof(lines[0]));
+        }
+    }
+    esp_zb_lock_release();
+
+    for (int i = 0; i < n; i++) {
+        uart_link_send_line(lines[i]);
+    }
+    char end[48];
+    snprintf(end, sizeof(end), "{\"status\":\"devices_end\",\"count\":%d}", n);
+    uart_link_send_line(end);
+}
+
 static void on_uart_line(const char *line)
 {
-    char out[160];
+    char out[200];
 
     line = skip_ws(line);
     if (line[0] != '{') {
         /* Not JSON (boot banner of the peer, noise...): ignore silently. */
         ESP_LOGD(TAG, "Ignoring non-JSON line");
+        return;
+    }
+    if (!json_value(line, "cmd")) {
+        /* JSON without "cmd" (e.g. our own lines echoed back by the peer or a
+         * TX/RX loop): never answer, or an echo would start an endless loop. */
+        ESP_LOGD(TAG, "Ignoring JSON line without \"cmd\"");
         return;
     }
 
@@ -511,17 +1167,20 @@ static void on_uart_line(const char *line)
         uint16_t pan = esp_zb_get_pan_id();
         uint8_t ch = esp_zb_get_current_channel();
         uint16_t sa = esp_zb_get_short_address();
+        int ndev = dev_count();
         esp_zb_lock_release();
         if (up) {
             snprintf(out, sizeof(out),
                      "{\"status\":\"joined\",\"role\":\"%s\",\"pan\":\"0x%04X\",\"ch\":%u,"
-                     "\"addr\":\"0x%04X\",\"permit_join\":%lu}",
-                     APP_ROLE_STR, pan, ch, sa, (unsigned long)permit_join_remaining_s());
+                     "\"addr\":\"0x%04X\",\"permit_join\":%lu,\"devices\":%d}",
+                     APP_ROLE_STR, pan, ch, sa, (unsigned long)permit_join_remaining_s(), ndev);
         } else {
             snprintf(out, sizeof(out), "{\"status\":\"%s\",\"role\":\"%s\"}",
                      APP_IS_COORDINATOR ? "forming" : "searching", APP_ROLE_STR);
         }
         uart_link_send_line(out);
+    } else if (json_cmd_is(line, "devices")) {
+        cmd_devices();
     } else if (json_cmd_is(line, "permit_join")) {
         long secs = APP_PJ_DEFAULT_S;
         const char *d = json_value(line, "duration");
@@ -548,6 +1207,46 @@ static void on_uart_line(const char *line)
         uart_link_send_line("{\"error\":\"unknown_cmd\"}");
     }
 }
+
+/* ------------------------------------------------------------------------ */
+/* Same commands on the USB console (bench testing without the Heltec):     */
+/* replies still go to UART1 and appear in the log as "TX ...".             */
+/* ------------------------------------------------------------------------ */
+
+#if CONFIG_APP_CONSOLE_COMMANDS
+static void console_cmd_task(void *arg)
+{
+    usb_serial_jtag_driver_config_t cfg = USB_SERIAL_JTAG_DRIVER_CONFIG_DEFAULT();
+    if (usb_serial_jtag_driver_install(&cfg) != ESP_OK) {
+        vTaskDelete(NULL);
+        return;
+    }
+    usb_serial_jtag_vfs_use_driver(); /* logs keep working through the driver */
+
+    char line[128];
+    size_t n = 0;
+    bool overflow = false;
+    uint8_t c;
+    for (;;) {
+        if (usb_serial_jtag_read_bytes(&c, 1, portMAX_DELAY) != 1) {
+            continue;
+        }
+        if (c == '\r' || c == '\n') {
+            if (!overflow && n > 0) {
+                line[n] = '\0';
+                ESP_LOGI(TAG, "Console command: %s", line);
+                on_uart_line(line);
+            }
+            n = 0;
+            overflow = false;
+        } else if (n < sizeof(line) - 1) {
+            line[n++] = (char)c;
+        } else {
+            overflow = true;
+        }
+    }
+}
+#endif
 
 /* ------------------------------------------------------------------------ */
 /* BOOT button: short press = permit-join, hold 10 s = factory reset         */
@@ -613,16 +1312,24 @@ static esp_zb_ep_list_t *create_endpoints(void)
 
     /* 0x0402 server: mirror of the last received value. */
     esp_zb_temperature_meas_cluster_cfg_t temp_cfg = {
-        .measured_value = TEMP_INVALID,
+        .measured_value = S16_INVALID,
         .min_value = -4000,  /* -40.00 C */
         .max_value = 12500,  /* 125.00 C */
     };
     ESP_ERROR_CHECK(esp_zb_cluster_list_add_temperature_meas_cluster(
         clusters, esp_zb_temperature_meas_cluster_create(&temp_cfg), ESP_ZB_ZCL_CLUSTER_SERVER_ROLE));
 
-    /* 0x0402 client: target of sensor bindings / attribute reports. */
+    /* Client roles: targets of sensor bindings, reports and read responses. */
+    ESP_ERROR_CHECK(esp_zb_cluster_list_add_basic_cluster(
+        clusters, esp_zb_zcl_attr_list_create(CL_BASIC), ESP_ZB_ZCL_CLUSTER_CLIENT_ROLE));
+    ESP_ERROR_CHECK(esp_zb_cluster_list_add_power_config_cluster(
+        clusters, esp_zb_zcl_attr_list_create(CL_POWER), ESP_ZB_ZCL_CLUSTER_CLIENT_ROLE));
     ESP_ERROR_CHECK(esp_zb_cluster_list_add_temperature_meas_cluster(
-        clusters, esp_zb_zcl_attr_list_create(TEMP_CLUSTER), ESP_ZB_ZCL_CLUSTER_CLIENT_ROLE));
+        clusters, esp_zb_zcl_attr_list_create(CL_TEMP), ESP_ZB_ZCL_CLUSTER_CLIENT_ROLE));
+    ESP_ERROR_CHECK(esp_zb_cluster_list_add_pressure_meas_cluster(
+        clusters, esp_zb_zcl_attr_list_create(CL_PRESS), ESP_ZB_ZCL_CLUSTER_CLIENT_ROLE));
+    ESP_ERROR_CHECK(esp_zb_cluster_list_add_humidity_meas_cluster(
+        clusters, esp_zb_zcl_attr_list_create(CL_HUM), ESP_ZB_ZCL_CLUSTER_CLIENT_ROLE));
 
     esp_zb_ep_list_t *eps = esp_zb_ep_list_create();
     esp_zb_endpoint_config_t ep_cfg = {
@@ -674,6 +1381,7 @@ void app_main(void)
         err = nvs_flash_init();
     }
     ESP_ERROR_CHECK(err);
+    dev_table_load();
 
     ESP_ERROR_CHECK(uart_link_init(on_uart_line));
 
@@ -683,8 +1391,11 @@ void app_main(void)
     };
     ESP_ERROR_CHECK(esp_zb_platform_config(&platform));
 
-    xTaskCreate(zigbee_task, "zigbee_main", 4096, NULL, 5, NULL);
+    xTaskCreate(zigbee_task, "zigbee_main", 6144, NULL, 5, NULL);
 #if CONFIG_APP_BUTTON_ENABLE
     xTaskCreate(button_task, "boot_btn", 2560, NULL, 4, NULL);
+#endif
+#if CONFIG_APP_CONSOLE_COMMANDS
+    xTaskCreate(console_cmd_task, "console_cmd", 4096, NULL, 3, NULL);
 #endif
 }
