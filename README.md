@@ -1,6 +1,6 @@
 # esp32h2-zigbee-uart
 
-Firmware ESP-IDF pour **ESP32-H2 SuperMini** : la carte est le **coordinateur Zigbee 3.0 autonome, multi-sondes** de son propre réseau, en remplacement complet d'une LiXee-Box. Les sondes s'appairent directement sur l'H2. Il reçoit leurs mesures et les retransmet en **UART, une ligne JSON par mesure**, vers un **Heltec WiFi LoRa 32 V3** (ESP32-S3) qui exécute OpenFrisquetVisio :
+Firmware ESP-IDF pour **ESP32-H2 SuperMini** : la carte est le **coordinateur Zigbee 3.0 autonome, multi-sondes** de son propre réseau. Les sondes s'appairent directement sur l'H2. Il reçoit leurs mesures et les retransmet en **UART, une ligne JSON par mesure**, vers un **Heltec WiFi LoRa 32 V3** (ESP32-S3) qui exécute OpenFrisquetVisio :
 
 - température (`0x0402`), humidité (`0x0405`), pression (`0x0403`), batterie (`0x0001`) ;
 - chaque sonde est identifiée par son **adresse IEEE** (64 bits, immuable), en plus de son adresse réseau courte, qui peut changer ;
@@ -20,7 +20,7 @@ publication MQTT de chaque sonde, et choix par zone d'une sonde ou d'une fusion
      {"ieee":"00158d0001234567","src":"0xF5CE","ep":1,"temp":21.6,"unit":"C"}\n
 ```
 
-Le rôle reste modifiable : **Router** pour rejoindre un réseau existant (LiXee-Box, Zigbee2MQTT, ZHA…) ou **End Device** (voir [Changer de rôle](#changer-de-rôle)).
+Le rôle reste modifiable : **Router** pour rejoindre un réseau existant (Zigbee2MQTT, ZHA…) ou **End Device** (voir [Changer de rôle](#changer-de-rôle)).
 
 ## Matériel et brochage
 
@@ -57,7 +57,7 @@ Un **appui long de 10 s sur BOOT** fait un *factory reset* : l'H2 oublie le rés
 ### Appairer une sonde
 
 1. Ouvre le permit-join : redémarre l'H2, ou fais un appui court sur BOOT, ou envoie `{"cmd":"permit_join"}`. Les logs affichent `Network 0x…. OPEN for joining (180 s)`.
-2. Mets la sonde en mode appairage, en suivant sa notice (en général, appui long sur son bouton jusqu'au clignotement). Si elle était appairée à la LiXee-Box, elle doit d'abord la quitter : le reset de la sonde suffit.
+2. Mets la sonde en mode appairage, en suivant sa notice (en général, appui long sur son bouton jusqu'au clignotement). Si elle était appairée à un autre réseau Zigbee, elle doit d'abord le quitter : le reset de la sonde suffit.
 3. Au *Device Announce*, l'H2 enregistre l'IEEE de la sonde, émet `{"event":"device_joined",…}` sur l'UART et lance son **interview**, visible dans les logs :
    - lecture immédiate de `manufacturer` et `model` (Basic, endpoint 1), pendant que la sonde est encore réveillée ;
    - `Active_EP_req`, puis `Simple_Desc_req` sur chaque endpoint, pour savoir quels clusters la sonde expose (`0xf5ce endpoints: temp=1 hum=1 press=0 power=1 basic=1`) ;
@@ -251,7 +251,7 @@ La SuperMini apparaît comme `/dev/ttyACM0` (Espressif USB JTAG/serial, `303a:10
 ### Changer de rôle
 
 ```bash
-# Router : rejoint un réseau existant (LiXee-Box, Z2M, ZHA…)
+# Router : rejoint un réseau existant (Zigbee2MQTT, ZHA…)
 idf.py -B build-router -D SDKCONFIG=build-router/sdkconfig \
        -D SDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.defaults.router" build
 idf.py -B build-router -D SDKCONFIG=build-router/sdkconfig -p /dev/ttyACM0 flash

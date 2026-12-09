@@ -8,7 +8,7 @@ menu "H2 Zigbee -> UART bridge"
             help
                 Coordinator: forms and manages its own standalone network
                 (Trust Center), no external gateway needed.
-                Router: joins an existing network (e.g. a LiXee-Box, Z2M...).
+                Router: joins an existing network (e.g. Zigbee2MQTT, ZHA...).
                 End Device: select "Zigbee End Device" in the Zigbee menu
                 (sdkconfig.defaults.zed), which links the ZED stack.
 
