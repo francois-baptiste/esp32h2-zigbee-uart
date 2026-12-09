@@ -6,6 +6,14 @@ Firmware ESP-IDF pour **ESP32-H2 SuperMini** : la carte est le **coordinateur Zi
 - chaque sonde est identifiée par son **adresse IEEE** (64 bits, immuable), en plus de son adresse réseau courte, qui peut changer ;
 - fabricant et modèle (`0x0000` Basic) sont lus à l'appairage. Une table d'au plus 16 appareils est conservée en NVS.
 
+Côté Heltec, la passerelle est intégrée à OpenFrisquetVisio dans le fork
+[francois-baptiste/OpenFrisquetVisio](https://github.com/francois-baptiste/OpenFrisquetVisio/tree/feature/portail-satellite-virtuel)
+(branche `feature/portail-satellite-virtuel`, section
+[Passerelle Zigbee multi-sondes](https://github.com/francois-baptiste/OpenFrisquetVisio/tree/feature/portail-satellite-virtuel#-passerelle-zigbee-multi-sondes-esp32-h2-en-uart1)) :
+publication MQTT de chaque sonde, et choix par zone d'une sonde ou d'une fusion
+(min, max, moyenne) comme température ambiante. Projet d'origine :
+[FreedomNX/OpenFrisquetVisio](https://github.com/FreedomNX/OpenFrisquetVisio).
+
 ```
  Sondes Zigbee ──(rapports ZCL)──► ESP32-H2 SuperMini ──UART1 115200──► Heltec V3 (OpenFrisquetVisio)
                                    Coordinateur (PAN propre)
@@ -280,3 +288,7 @@ Passe la carte en mode bootloader :
     ├── Kconfig.projbuild       options (rôle, canal, permit-join, bouton, UART, table, reporting)
     └── idf_component.yml       dépendances esp-zigbee-lib / esp-zboss-lib
 ```
+
+## Licence
+
+[GPL-3.0](LICENSE), comme OpenFrisquetVisio.
